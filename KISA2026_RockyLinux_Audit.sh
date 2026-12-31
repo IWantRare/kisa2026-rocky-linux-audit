@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KISA2026 Rocky Linux read-only assessment v1.1.1
+# KISA2026 Rocky Linux read-only assessment v1.1.2
 # Independent implementation from KISA 2026 guide, Chapter 01, pp.12-171.
 # https://www.kisa.or.kr/2060204/form?postSeq=22
 # No remediation, package installation, network scanning or configuration changes.
@@ -11,7 +11,7 @@ ORIGINAL_PATH=$PATH
 # Use known system search paths for audit commands; report original PATH separately.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-VERSION=1.1.1
+VERSION=1.1.2
 TIME_LIMIT=180
 OUTPUT_BASE="$PWD/results"
 SELECTED=()
@@ -879,7 +879,16 @@ check_41() { service_check '^(autofs|automount|automountd)([.@-]|$)' '' review '
 check_42() { service_check '^(rpcbind|rpc\.statd|rpc\.mountd|rpc\.rquotad|rpc\.nfsd|rpc\.gssd|rpc\.idmapd|rpc-statd|rpc-gssd|rpc-svcgssd|nfs-idmapd|rquotad)([.@-]|$)' '111' review 'RPC'; }
 
 # U-43.sh
-check_43() { service_check '^(ypserv|ypbind|yppasswdd|ypxfrd|rpc\.yppasswdd|nis)([.@-]|$)' '' banned 'NIS'; }
+check_43() {
+    # nis-domainname.service (hostname package on EL) only initializes the NIS
+    # domain name. It is not a NIS/NIS+ server or client daemon.
+    # Preserve its observed state separately, not as a vulnerability trigger.
+    service '^nis-domainname([.]service)?$' ''
+    local helper=$SERVICE_STATE
+    # Match actual NIS/NIS+ daemon names and conventional unit aliases.
+    # In particular, do not treat any arbitrary "nis-*" unit as a daemon.
+    service_check '^(ypserv|ypbind|yppasswdd|ypxfrd|ypupdated|rpc\.(yppasswdd|ypupdated|nisd)|nisd|nisplus|nis-(client|server))([.@-]|$)|^nis([.@]|$)' '' banned "NIS (도메인명 초기화 보조 서비스 nis-domainname=$helper, 판정 제외)"
+}
 
 # U-44.sh
 check_44() { service_check '^(tftp|tftpd|in.tftpd|talk|talkd|ntalk|ntalkd|in.talkd|in.ntalkd)([.@-]|$)' '69|517|518' banned 'TFTP/Talk/NTalk' yes; }
@@ -1252,6 +1261,34 @@ self_test() (
             fi
         done
     done
+    # Rocky 8.8 regression: hostname's NIS domain initializer is not an NIS daemon.
+    # Exercise actual U-43 and the persisted report, with synthetic inventories.
+    local nis_case
+    for nis_case in helper_only active_ypserv enabled_ypbind process_ypbind rpc_update nisplus no_daemons partial_inventory; do
+        UNIT_OK=1; SOCK_OK=1; PS_OK=1
+        UNITS='nis-domainname.service loaded active exited Set NIS domain'
+        UNIT_FILES='nis-domainname.service enabled enabled'
+        PROCS=''; SOCKETS=''
+        expected=Vulnerable
+        case $nis_case in
+            helper_only) expected=Good;;
+            active_ypserv) UNITS+=$'\nypserv.service loaded active running NIS server';;
+            enabled_ypbind) UNIT_FILES+=$'\nypbind.service enabled enabled';;
+            process_ypbind) PROCS='ypbind';;
+            rpc_update) PROCS='rpc.ypupdated';;
+            nisplus) PROCS='rpc.nisd';;
+            no_daemons) UNITS=''; UNIT_FILES=''; expected=Good;;
+            partial_inventory) PS_OK=0; expected=Manual;;
+        esac
+        : > "$REPORT_DIR/KISA2026_result.txt"
+        : > "$REPORT_DIR/KISA2026_summary.tsv"
+        if ! run_one U-43 >/dev/null || ! grep -Fxq "STATUS=$expected" "$REPORT_DIR/items/U-43.txt" ||
+           ! grep -Fq "U-43"$'\t'"$expected"$'\t' "$REPORT_DIR/KISA2026_summary.tsv"; then
+            printf 'FAIL: U-43 %s must persist %s (got %s)\n' "$nis_case" "$expected" "$(grep '^STATUS=' "$REPORT_DIR/items/U-43.txt" || :)" >&2
+            return 1
+        fi
+    done
+    printf '%s\n' 'PASS: U-43 helper-only, actual daemons, enabled units, NIS+, absent and partial inventory (8 cases).'
     # A genuine unexpected nonzero exit must remain Error.
     check_01() { emit Good "synthetic evidence" "synthetic review"; return 7; }
     run_one U-01 >/dev/null || return 1

@@ -103,6 +103,34 @@ self_test() (
             fi
         done
     done
+    # Rocky 8.8 regression: hostname's NIS domain initializer is not an NIS daemon.
+    # Exercise actual U-43 and the persisted report, with synthetic inventories.
+    local nis_case
+    for nis_case in helper_only active_ypserv enabled_ypbind process_ypbind rpc_update nisplus no_daemons partial_inventory; do
+        UNIT_OK=1; SOCK_OK=1; PS_OK=1
+        UNITS='nis-domainname.service loaded active exited Set NIS domain'
+        UNIT_FILES='nis-domainname.service enabled enabled'
+        PROCS=''; SOCKETS=''
+        expected=Vulnerable
+        case $nis_case in
+            helper_only) expected=Good;;
+            active_ypserv) UNITS+=$'\nypserv.service loaded active running NIS server';;
+            enabled_ypbind) UNIT_FILES+=$'\nypbind.service enabled enabled';;
+            process_ypbind) PROCS='ypbind';;
+            rpc_update) PROCS='rpc.ypupdated';;
+            nisplus) PROCS='rpc.nisd';;
+            no_daemons) UNITS=''; UNIT_FILES=''; expected=Good;;
+            partial_inventory) PS_OK=0; expected=Manual;;
+        esac
+        : > "$REPORT_DIR/KISA2026_result.txt"
+        : > "$REPORT_DIR/KISA2026_summary.tsv"
+        if ! run_one U-43 >/dev/null || ! grep -Fxq "STATUS=$expected" "$REPORT_DIR/items/U-43.txt" ||
+           ! grep -Fq "U-43"$'\t'"$expected"$'\t' "$REPORT_DIR/KISA2026_summary.tsv"; then
+            printf 'FAIL: U-43 %s must persist %s (got %s)\n' "$nis_case" "$expected" "$(grep '^STATUS=' "$REPORT_DIR/items/U-43.txt" || :)" >&2
+            return 1
+        fi
+    done
+    printf '%s\n' 'PASS: U-43 helper-only, actual daemons, enabled units, NIS+, absent and partial inventory (8 cases).'
     # A genuine unexpected nonzero exit must remain Error.
     check_01() { emit Good "synthetic evidence" "synthetic review"; return 7; }
     run_one U-01 >/dev/null || return 1

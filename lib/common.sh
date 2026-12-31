@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KISA2026 Rocky Linux read-only assessment v1.1.1
+# KISA2026 Rocky Linux read-only assessment v1.1.2
 # Independent implementation from KISA 2026 guide, Chapter 01, pp.12-171.
 # https://www.kisa.or.kr/2060204/form?postSeq=22
 # No remediation, package installation, network scanning or configuration changes.
@@ -11,7 +11,7 @@ ORIGINAL_PATH=$PATH
 # Use known system search paths for audit commands; report original PATH separately.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-VERSION=1.1.1
+VERSION=1.1.2
 TIME_LIMIT=180
 OUTPUT_BASE="$PWD/results"
 SELECTED=()
