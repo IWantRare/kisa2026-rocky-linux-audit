@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_56() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local e=$SERVICE_EVIDENCE v
     if ftp_conf; then v=$(kv tcp_wrappers "$FTP_CONF"); e+=$'\n'"vsftpd tcp_wrappers=${v:-unset}"; fi
     emit Manual "$e" '허용 IP 기반 방화벽/서비스 접근제어와 실제 사용 가능한 접근 제한 기능 확인. hosts.allow만으로 양호 처리하지 않음.'

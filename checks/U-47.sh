@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_47() {
-    applicable "$MAIL_RE" '25|465|587' '메일' || return
+    applicable "$MAIL_RE" '25|465|587' '메일' || return 0
     local e=$SERVICE_EVIDENCE v
     if has postconf; then
         # Read only parameter values; do not expose network lists.

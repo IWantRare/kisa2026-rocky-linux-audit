@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_48() {
-    applicable "$MAIL_RE" '25|465|587' '메일' || return
+    applicable "$MAIL_RE" '25|465|587' '메일' || return 0
     local e=$SERVICE_EVIDENCE v='' send=0 ex=0
     if has postconf; then
         v=$(timeout 8 postconf -h disable_vrfy_command 2>/dev/null) || v=''

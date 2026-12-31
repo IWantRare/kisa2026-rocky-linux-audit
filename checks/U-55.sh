@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_55() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local candidates
     candidates=$(awk -F: '$1=="ftp" || $1=="anonymous" {print $1" shell="$7}' /etc/passwd)
     emit Manual "$SERVICE_EVIDENCE"$'\n'"${candidates:-기본 FTP 이름의 로컬 계정 없음}" '실제 FTP 허용 사용자(가상 계정 포함)를 식별하여 false/nologin 쉘인지 확인.'

@@ -12,6 +12,6 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_49() {
-    applicable "$DNS_RE" '53' DNS || return
+    applicable "$DNS_RE" '53' DNS || return 0
     emit Manual "$SERVICE_EVIDENCE"$'\n'"$(package_versions bind bind-utils unbound dnsmasq pdns)" 'DNS 데몬/버전과 벤더 보안 수정 및 정기 패치 정책 비교. 설치 버전 숫자만으로 최신 판단하지 않음.'
 }

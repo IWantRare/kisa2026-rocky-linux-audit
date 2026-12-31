@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_51() {
-    applicable "$DNS_RE" '53' DNS || return
+    applicable "$DNS_RE" '53' DNS || return 0
     local e=$SERVICE_EVIDENCE n
     if [[ -r /etc/named.conf ]]; then
         n=$(awk '!/^[[:space:]]*(#|\/\/)/ && /(allow-update|update-policy)/ {n++}END{print n+0}' /etc/named.conf)

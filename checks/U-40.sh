@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_40() {
-    applicable "$NFS_RE" '2049' NFS || return
+    applicable "$NFS_RE" '2049' NFS || return 0
     local e=$SERVICE_EVIDENCE f info ow m n=0 bad=0 wide=0
     for f in /etc/exports /etc/exports.d/*.exports; do
         [[ -f $f ]] || continue; ((n++))

@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_46() {
-    applicable "$MAIL_RE" '25|465|587' '메일' || return
+    applicable "$MAIL_RE" '25|465|587' '메일' || return 0
     local e=$SERVICE_EVIDENCE p v
     p=/usr/sbin/postsuper
     if exists "$p"; then

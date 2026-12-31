@@ -66,6 +66,49 @@ self_test() (
     grep -q '^STATUS=Manual$' "$REPORT_DIR/items/U-01.txt"
     grep -q 'synthetic evidence' "$REPORT_DIR/KISA2026_result.txt"
     grep -q $'^U-01\tManual\t' "$REPORT_DIR/KISA2026_summary.tsv"
+    # Regression: an applicability gate can emit a final N/A or Manual result
+    # while returning false to skip service-specific probes. Verify the saved
+    # result, not only the helper function. No live service/config probe.
+    local id state expected port
+    local -a gated=(U-40 U-45 U-46 U-47 U-48 U-49 U-50 U-51 U-53 U-54 U-55 U-56 U-57 U-59 U-60 U-61)
+    for state in absent unknown candidate legacy; do
+        for id in "${gated[@]}"; do
+            UNIT_OK=1; SOCK_OK=1; PS_OK=1
+            UNITS=''; UNIT_FILES=''; PROCS=''; SOCKETS=''
+            expected=Manual
+            case $state in
+                absent) expected=N/A;;
+                unknown) UNIT_OK=0; SOCK_OK=0; PS_OK=0;;
+                candidate)
+                    case $id in
+                        U-40) port=2049;;
+                        U-45|U-46|U-47|U-48) port=25;;
+                        U-49|U-50|U-51) port=53;;
+                        U-53|U-54|U-55|U-56|U-57) port=21;;
+                        U-59|U-60|U-61) port=161;;
+                    esac
+                    SOCKETS="tcp LISTEN 0 128 0.0.0.0:$port 0.0.0.0:*";;
+                legacy)
+                    # Legacy activation ambiguity matters for FTP checks only.
+                    case $id in U-53|U-54|U-55|U-56|U-57) ;; *) continue;; esac
+                    UNITS='xinetd.service loaded active running Xinetd';;
+            esac
+            : > "$REPORT_DIR/KISA2026_result.txt"
+            : > "$REPORT_DIR/KISA2026_summary.tsv"
+            if ! run_one "$id" >/dev/null || ! grep -Fxq "STATUS=$expected" "$REPORT_DIR/items/$id.txt" ||
+               ! grep -Fq "$id"$'\t'"$expected"$'\t' "$REPORT_DIR/KISA2026_summary.tsv" ||
+               ! grep -Fq "STATUS=$expected" "$REPORT_DIR/KISA2026_result.txt"; then
+                printf 'FAIL: %s state=%s must persist %s (got %s)\n' "$id" "$state" "$expected" "$(grep '^STATUS=' "$REPORT_DIR/items/$id.txt" || :)" >&2
+                return 1
+            fi
+        done
+    done
+    # A genuine unexpected nonzero exit must remain Error.
+    check_01() { emit Good "synthetic evidence" "synthetic review"; return 7; }
+    run_one U-01 >/dev/null || return 1
+    grep -Fxq 'STATUS=Error' "$REPORT_DIR/items/U-01.txt"
+    grep -Fq 'Probe failed (exit=7)' "$REPORT_DIR/items/U-01.txt"
+    printf '%s\n' 'PASS: 53 applicability-gate cases (16 absent, 16 unknown, 16 candidate, 5 legacy) and genuine probe failure.'
     printf '%s\n' 'PASS: 67 check functions, 67 unique metadata entries, mode/decimal/PAM/config parsing, service-state synthetic cases and report output.'
     printf '%s\n' 'NOTE: syntax/fixture checks only; Rocky 8/9/10 native VM runtime verification is separate.'
 )

@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_53() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local e=$SERVICE_EVIDENCE v
     if ftp_conf; then
         v=$(kv ftpd_banner "$FTP_CONF")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KISA2026 Rocky Linux read-only assessment v1.1.0
+# KISA2026 Rocky Linux read-only assessment v1.1.1
 # Independent implementation from KISA 2026 guide, Chapter 01, pp.12-171.
 # https://www.kisa.or.kr/2060204/form?postSeq=22
 # No remediation, package installation, network scanning or configuration changes.
@@ -11,7 +11,7 @@ ORIGINAL_PATH=$PATH
 # Use known system search paths for audit commands; report original PATH separately.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-VERSION=1.1.0
+VERSION=1.1.1
 TIME_LIMIT=180
 OUTPUT_BASE="$PWD/results"
 SELECTED=()
@@ -198,6 +198,7 @@ service_check() {
     esac
 }
 # Return success when a service-dependent check should continue.
+# False indicates a completed N/A or Manual result: callers must use || return 0.
 applicable() {
     local pattern=$1 ports=$2 label=$3 legacy=${4:-no}
     service "$pattern" "$ports"
@@ -853,7 +854,7 @@ check_39() { service_check "$NFS_RE" '2049' review NFS; }
 
 # U-40.sh
 check_40() {
-    applicable "$NFS_RE" '2049' NFS || return
+    applicable "$NFS_RE" '2049' NFS || return 0
     local e=$SERVICE_EVIDENCE f info ow m n=0 bad=0 wide=0
     for f in /etc/exports /etc/exports.d/*.exports; do
         [[ -f $f ]] || continue; ((n++))
@@ -885,13 +886,13 @@ check_44() { service_check '^(tftp|tftpd|in.tftpd|talk|talkd|ntalk|ntalkd|in.tal
 
 # U-45.sh
 check_45() {
-    applicable "$MAIL_RE" '25|465|587' '메일' || return
+    applicable "$MAIL_RE" '25|465|587' '메일' || return 0
     emit Manual "$SERVICE_EVIDENCE"$'\n'"$(package_versions postfix sendmail exim)" '설치된 실제 메일 서비스와 Rocky/RHEL 보안 권고 및 백포트 수정 이력 비교. 인터넷 조회 없이 최신 여부를 단정하지 않음.'
 }
 
 # U-46.sh
 check_46() {
-    applicable "$MAIL_RE" '25|465|587' '메일' || return
+    applicable "$MAIL_RE" '25|465|587' '메일' || return 0
     local e=$SERVICE_EVIDENCE p v
     p=/usr/sbin/postsuper
     if exists "$p"; then
@@ -909,7 +910,7 @@ check_46() {
 
 # U-47.sh
 check_47() {
-    applicable "$MAIL_RE" '25|465|587' '메일' || return
+    applicable "$MAIL_RE" '25|465|587' '메일' || return 0
     local e=$SERVICE_EVIDENCE v
     if has postconf; then
         # Read only parameter values; do not expose network lists.
@@ -921,7 +922,7 @@ check_47() {
 
 # U-48.sh
 check_48() {
-    applicable "$MAIL_RE" '25|465|587' '메일' || return
+    applicable "$MAIL_RE" '25|465|587' '메일' || return 0
     local e=$SERVICE_EVIDENCE v='' send=0 ex=0
     if has postconf; then
         v=$(timeout 8 postconf -h disable_vrfy_command 2>/dev/null) || v=''
@@ -936,13 +937,13 @@ check_48() {
 
 # U-49.sh
 check_49() {
-    applicable "$DNS_RE" '53' DNS || return
+    applicable "$DNS_RE" '53' DNS || return 0
     emit Manual "$SERVICE_EVIDENCE"$'\n'"$(package_versions bind bind-utils unbound dnsmasq pdns)" 'DNS 데몬/버전과 벤더 보안 수정 및 정기 패치 정책 비교. 설치 버전 숫자만으로 최신 판단하지 않음.'
 }
 
 # U-50.sh
 check_50() {
-    applicable "$DNS_RE" '53' DNS || return
+    applicable "$DNS_RE" '53' DNS || return 0
     local e=$SERVICE_EVIDENCE n
     if [[ -r /etc/named.conf ]]; then
         n=$(awk '!/^[[:space:]]*(#|\/\/)/ && /allow-transfer/ {n++}END{print n+0}' /etc/named.conf)
@@ -953,7 +954,7 @@ check_50() {
 
 # U-51.sh
 check_51() {
-    applicable "$DNS_RE" '53' DNS || return
+    applicable "$DNS_RE" '53' DNS || return 0
     local e=$SERVICE_EVIDENCE n
     if [[ -r /etc/named.conf ]]; then
         n=$(awk '!/^[[:space:]]*(#|\/\/)/ && /(allow-update|update-policy)/ {n++}END{print n+0}' /etc/named.conf)
@@ -967,7 +968,7 @@ check_52() { service_check "$TELNET_RE" '23' banned Telnet yes; }
 
 # U-53.sh
 check_53() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local e=$SERVICE_EVIDENCE v
     if ftp_conf; then
         v=$(kv ftpd_banner "$FTP_CONF")
@@ -978,7 +979,7 @@ check_53() {
 
 # U-54.sh
 check_54() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local e=$SERVICE_EVIDENCE v localp anonp anon
     if ftp_conf; then
         v=$(kv ssl_enable "$FTP_CONF"); localp=$(kv force_local_logins_ssl "$FTP_CONF")
@@ -991,7 +992,7 @@ check_54() {
 
 # U-55.sh
 check_55() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local candidates
     candidates=$(awk -F: '$1=="ftp" || $1=="anonymous" {print $1" shell="$7}' /etc/passwd)
     emit Manual "$SERVICE_EVIDENCE"$'\n'"${candidates:-기본 FTP 이름의 로컬 계정 없음}" '실제 FTP 허용 사용자(가상 계정 포함)를 식별하여 false/nologin 쉘인지 확인.'
@@ -999,7 +1000,7 @@ check_55() {
 
 # U-56.sh
 check_56() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local e=$SERVICE_EVIDENCE v
     if ftp_conf; then v=$(kv tcp_wrappers "$FTP_CONF"); e+=$'\n'"vsftpd tcp_wrappers=${v:-unset}"; fi
     emit Manual "$e" '허용 IP 기반 방화벽/서비스 접근제어와 실제 사용 가능한 접근 제한 기능 확인. hosts.allow만으로 양호 처리하지 않음.'
@@ -1007,7 +1008,7 @@ check_56() {
 
 # U-57.sh
 check_57() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local e=$SERVICE_EVIDENCE n=0 rootn=0 f v
     for f in /etc/ftpusers /etc/ftpd/ftpusers /etc/vsftpd/ftpusers /etc/vsftpd.ftpusers /etc/vsftpd/user_list /etc/vsftpd.user_list; do
         [[ -r $f ]] || continue; ((n++))
@@ -1024,7 +1025,7 @@ check_58() { service_check "$SNMP_RE" '161|162' review SNMP; }
 
 # U-59.sh
 check_59() {
-    applicable "$SNMP_RE" '161|162' SNMP || return
+    applicable "$SNMP_RE" '161|162' SNMP || return 0
     snmp_stats
     if ((SNMP_V1V2>0)); then emit Vulnerable "$SNMP_E" 'v1/v2c 커뮤니티 기반 설정 확인. 실제 활성 버전 및 v3 authPriv 사용 검토.'
     else emit Manual "$SNMP_E" '실제 v3 제한, config include/명령행, trap 설정과 보안 수준 확인.'; fi
@@ -1032,7 +1033,7 @@ check_59() {
 
 # U-60.sh
 check_60() {
-    applicable "$SNMP_RE" '161|162' SNMP || return
+    applicable "$SNMP_RE" '161|162' SNMP || return 0
     snmp_stats
     if ((SNMP_WEAK>0)); then emit Vulnerable "$SNMP_E" '기본값 또는 복잡도 기준 미충족 커뮤니티 검출(문자열 비공개).'
     else emit Manual "$SNMP_E" 'v1/v2c 미사용(v3 전용) 여부, 추가 구성과 커뮤니티 복잡도 유효성 확인. 원문 미저장.'; fi
@@ -1040,7 +1041,7 @@ check_60() {
 
 # U-61.sh
 check_61() {
-    applicable "$SNMP_RE" '161|162' SNMP || return
+    applicable "$SNMP_RE" '161|162' SNMP || return 0
     snmp_stats
     if ((SNMP_WIDE>0)); then emit Vulnerable "$SNMP_E" '커뮤니티 설정 내 모든 출발지 허용 후보 확인. 외부 방화벽 등의 보완 통제 별도 검토.'
     else emit Manual "$SNMP_E" 'SNMP VACM/source 제한, IPv4/IPv6 및 방화벽의 기관 허용 IP 대조 필요.'; fi
@@ -1214,6 +1215,49 @@ self_test() (
     grep -q '^STATUS=Manual$' "$REPORT_DIR/items/U-01.txt"
     grep -q 'synthetic evidence' "$REPORT_DIR/KISA2026_result.txt"
     grep -q $'^U-01\tManual\t' "$REPORT_DIR/KISA2026_summary.tsv"
+    # Regression: an applicability gate can emit a final N/A or Manual result
+    # while returning false to skip service-specific probes. Verify the saved
+    # result, not only the helper function. No live service/config probe.
+    local id state expected port
+    local -a gated=(U-40 U-45 U-46 U-47 U-48 U-49 U-50 U-51 U-53 U-54 U-55 U-56 U-57 U-59 U-60 U-61)
+    for state in absent unknown candidate legacy; do
+        for id in "${gated[@]}"; do
+            UNIT_OK=1; SOCK_OK=1; PS_OK=1
+            UNITS=''; UNIT_FILES=''; PROCS=''; SOCKETS=''
+            expected=Manual
+            case $state in
+                absent) expected=N/A;;
+                unknown) UNIT_OK=0; SOCK_OK=0; PS_OK=0;;
+                candidate)
+                    case $id in
+                        U-40) port=2049;;
+                        U-45|U-46|U-47|U-48) port=25;;
+                        U-49|U-50|U-51) port=53;;
+                        U-53|U-54|U-55|U-56|U-57) port=21;;
+                        U-59|U-60|U-61) port=161;;
+                    esac
+                    SOCKETS="tcp LISTEN 0 128 0.0.0.0:$port 0.0.0.0:*";;
+                legacy)
+                    # Legacy activation ambiguity matters for FTP checks only.
+                    case $id in U-53|U-54|U-55|U-56|U-57) ;; *) continue;; esac
+                    UNITS='xinetd.service loaded active running Xinetd';;
+            esac
+            : > "$REPORT_DIR/KISA2026_result.txt"
+            : > "$REPORT_DIR/KISA2026_summary.tsv"
+            if ! run_one "$id" >/dev/null || ! grep -Fxq "STATUS=$expected" "$REPORT_DIR/items/$id.txt" ||
+               ! grep -Fq "$id"$'\t'"$expected"$'\t' "$REPORT_DIR/KISA2026_summary.tsv" ||
+               ! grep -Fq "STATUS=$expected" "$REPORT_DIR/KISA2026_result.txt"; then
+                printf 'FAIL: %s state=%s must persist %s (got %s)\n' "$id" "$state" "$expected" "$(grep '^STATUS=' "$REPORT_DIR/items/$id.txt" || :)" >&2
+                return 1
+            fi
+        done
+    done
+    # A genuine unexpected nonzero exit must remain Error.
+    check_01() { emit Good "synthetic evidence" "synthetic review"; return 7; }
+    run_one U-01 >/dev/null || return 1
+    grep -Fxq 'STATUS=Error' "$REPORT_DIR/items/U-01.txt"
+    grep -Fq 'Probe failed (exit=7)' "$REPORT_DIR/items/U-01.txt"
+    printf '%s\n' 'PASS: 53 applicability-gate cases (16 absent, 16 unknown, 16 candidate, 5 legacy) and genuine probe failure.'
     printf '%s\n' 'PASS: 67 check functions, 67 unique metadata entries, mode/decimal/PAM/config parsing, service-state synthetic cases and report output.'
     printf '%s\n' 'NOTE: syntax/fixture checks only; Rocky 8/9/10 native VM runtime verification is separate.'
 )

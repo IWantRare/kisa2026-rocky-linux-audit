@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_59() {
-    applicable "$SNMP_RE" '161|162' SNMP || return
+    applicable "$SNMP_RE" '161|162' SNMP || return 0
     snmp_stats
     if ((SNMP_V1V2>0)); then emit Vulnerable "$SNMP_E" 'v1/v2c 커뮤니티 기반 설정 확인. 실제 활성 버전 및 v3 authPriv 사용 검토.'
     else emit Manual "$SNMP_E" '실제 v3 제한, config include/명령행, trap 설정과 보안 수준 확인.'; fi

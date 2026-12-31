@@ -12,7 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_57() {
-    applicable "$FTP_RE" '21|990' FTP yes || return
+    applicable "$FTP_RE" '21|990' FTP yes || return 0
     local e=$SERVICE_EVIDENCE n=0 rootn=0 f v
     for f in /etc/ftpusers /etc/ftpd/ftpusers /etc/vsftpd/ftpusers /etc/vsftpd.ftpusers /etc/vsftpd/user_list /etc/vsftpd.user_list; do
         [[ -r $f ]] || continue; ((n++))

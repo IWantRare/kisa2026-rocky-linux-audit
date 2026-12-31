@@ -12,6 +12,6 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_45() {
-    applicable "$MAIL_RE" '25|465|587' '메일' || return
+    applicable "$MAIL_RE" '25|465|587' '메일' || return 0
     emit Manual "$SERVICE_EVIDENCE"$'\n'"$(package_versions postfix sendmail exim)" '설치된 실제 메일 서비스와 Rocky/RHEL 보안 권고 및 백포트 수정 이력 비교. 인터넷 조회 없이 최신 여부를 단정하지 않음.'
 }
