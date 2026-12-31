@@ -12,7 +12,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_54() {
-    applicable "$FTP_RE" '21|990' FTP yes || return 0
+    # KISA p.131: plaintext FTP not active -> Good (not N/A).
+    applicable "$FTP_RE" '21|990' FTP yes Good || return 0
     local e=$SERVICE_EVIDENCE v localp anonp anon
     if ftp_conf; then
         v=$(kv ssl_enable "$FTP_CONF"); localp=$(kv force_local_logins_ssl "$FTP_CONF")

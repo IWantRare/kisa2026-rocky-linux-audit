@@ -12,5 +12,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 # BEGIN CHECK CODE
 check_07() {
-    emit Manual "$(awk -F: '{printf "%s uid=%s shell=%s\n",$1,$3,$7}' /etc/passwd)" '업무에 불필요한 계정은 담당자가 식별. 시스템·서비스 계정 존재 자체는 취약이 아님.'
+    local e
+    if ! e=$(account_inventory); then emit Error '로컬 계정 목록을 읽지 못함.' '권한 및 계정 DB 확인.'; return 0; fi
+    emit Manual "$e" '로컬 계정과 비밀번호 상태(PS=설정, LK=잠금, NP=미설정)를 확인. 잠금이 모든 인증수단 차단을 보장하지 않으며, 계정의 업무 필요성은 담당자 확인. 비밀번호 해시 미기록.'
 }

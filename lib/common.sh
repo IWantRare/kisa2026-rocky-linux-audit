@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KISA2026 Rocky Linux read-only assessment v1.1.2
+# KISA2026 Rocky Linux read-only assessment v1.2.0
 # Independent implementation from KISA 2026 guide, Chapter 01, pp.12-171.
 # https://www.kisa.or.kr/2060204/form?postSeq=22
 # No remediation, package installation, network scanning or configuration changes.
@@ -11,7 +11,7 @@ ORIGINAL_PATH=$PATH
 # Use known system search paths for audit commands; report original PATH separately.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-VERSION=1.1.2
+VERSION=1.2.0
 TIME_LIMIT=180
 OUTPUT_BASE="$PWD/results"
 SELECTED=()
@@ -174,7 +174,7 @@ service() {
 SSH_RE='^(sshd|ssh)([.@-]|$)'
 FTP_RE='^(vsftpd|proftpd|pure-ftpd|ftpd|ftp)([.@-]|$)'
 MAIL_RE='^(postfix|sendmail|exim|smtpd)([.@-]|$)'
-DNS_RE='^(named|bind9|unbound|dnsmasq|coredns|pdns)([.@-]|$)'
+DNS_RE='^(named|bind9|dnsmasq|coredns|pdns)([.@-]|$)|^unbound([.@]|$)' # exclude unbound-anchor and other helpers
 NFS_RE='^(nfs-server|nfs-kernel-server|nfsd|rpc.mountd)([.@-]|$)'
 SNMP_RE='^(snmpd|snmptrapd)([.@-]|$)'
 R_RE='^(rsh|rlogin|rexec|in.rshd|in.rlogind|in.rexecd|rsyncd|rsync)([.@-]|$)'
@@ -197,17 +197,43 @@ service_check() {
       *) emit Manual "$label: $e" '서비스 식별 또는 활성 상태를 확정할 수 없음.';;
     esac
 }
+# Standard package inventory is supplemental evidence, not proof of runtime use.
+service_package_evidence() {
+    local label=$1
+    local -a pkgs
+    case $label in
+        NFS) pkgs=(nfs-utils rpcbind);;
+        메일) pkgs=(postfix sendmail exim);;
+        DNS) pkgs=(bind unbound dnsmasq coredns pdns);;
+        FTP) pkgs=(vsftpd proftpd pure-ftpd);;
+        SMB) pkgs=(samba samba-common);;
+        SNMP) pkgs=(net-snmp);;
+        inetd) pkgs=(xinetd inetd);;
+        *) return 0;;
+    esac
+    if ! has rpm; then printf 'RPM inventory unavailable\n'; return 0; fi
+    # rpm exits nonzero for missing packages; preserve the actual messages.
+    local out rc
+    rc=0; out=$(timeout 8 rpm -q "${pkgs[@]}" 2>&1) || rc=$?
+    printf '표준 패키지 조회 (rc=%s; 설치 여부 증거, 미사용과 별개):\n%s\n' "$rc" "${out:-조회 결과 없음}"
+}
 # Return success when a service-dependent check should continue.
-# False indicates a completed N/A or Manual result: callers must use || return 0.
+# False means a result has already been emitted; callers use || return 0.
 applicable() {
-    local pattern=$1 ports=$2 label=$3 legacy=${4:-no}
+    local pattern=$1 ports=$2 label=$3 legacy=${4:-no} absent_result=${5:-N/A}
     service "$pattern" "$ports"
-    local state=$SERVICE_STATE e=$SERVICE_EVIDENCE
+    local state=$SERVICE_STATE e="$SERVICE_EVIDENCE"$'\n'"$(service_package_evidence "$label")"
     if [[ $state == absent && $legacy == yes ]] && legacy_ambiguous; then
         emit Manual "$label: $e; inetd/xinetd 활성 또는 확인 불가" '실제 서비스 구성 추가 확인.'; return 1
     fi
     case $state in
-      absent) emit 'N/A' "$label: $e" '표준 대상 서비스 활성/부팅 활성 증거 없음.'; return 1;;
+      absent)
+        if [[ $absent_result == Good ]]; then
+            emit Good "$label: $e" '표준 대상 서비스 비활성화/미사용 증거 확인. 비표준 구성은 별도 확인.'
+        else
+            emit 'N/A' "$label: $e" '표준 대상 서비스 활성/부팅 활성 증거 없음. 설치 여부 및 운영 정책과 함께 해석.'
+        fi
+        return 1;;
       unknown|candidate) emit Manual "$label: $e" '서비스/포트 식별 또는 수집 상태 확인.'; return 1;;
       *) SERVICE_EVIDENCE=$e; SERVICE_STATE=$state; return 0;;
     esac
@@ -240,46 +266,96 @@ sshval() { awk -v k="$1" '$1==k {$1="";sub(/^ /,"");print;exit}' <<<"$SSH_OUT"; 
 login_users() {
     awk -F: '($1=="root" || ($7!="" && $7 !~ /(^|\/)(nologin|false|sync|shutdown|halt)$/)) {print $1 ":" $3 ":" $4 ":" $6 ":" $7}' /etc/passwd
 }
+# Report only coarse password state, never any shadow hash or key material.
+account_inventory() {
+    local passwd_file=${1:-/etc/passwd} shadow_file=${2:-/etc/shadow}
+    [[ -r $passwd_file ]] || return 1
+    if [[ ! -r $shadow_file || ! -s $shadow_file ]]; then
+        awk -F: '{print $1 " uid=" $3 " gid=" $4 " shell=" $7 " password=unknown"}' "$passwd_file"
+        return
+    fi
+    awk -F: 'NR==FNR {s[$1]=($2==""?"NP":($2~/^[!*]/?"LK":"PS")); next}
+        {print $1 " uid=" $3 " gid=" $4 " shell=" $7 " password=" (($1 in s)?s[$1]:"unknown")}' "$shadow_file" "$passwd_file"
+}
+ftp_default_accounts() {
+    [[ -r /etc/passwd ]] || return 1
+    awk -F: '$1=="ftp" || $1=="anonymous" {print $1 ":" $7}' /etc/passwd
+}
+# Evaluate actual octal mask bits, not arithmetic comparison.
+safe_umask() { [[ "$1" =~ ^[0-7]{1,4}$ ]] && (( (8#$1 & 8#022) == 8#022 )); }
 # Find only supported mounted local filesystems. Limit each entire scan using timeout.
 # No traversal of proc/sys/dev, remote fs, or the created output directory.
 local_scan() {
     local desc=$1; shift
-    local mount_data target fs output rc total=0 err=0 n=0 start=$SECONDS left
+    local mount_data target fs output rc total=0 err=0 n=0 skipped=0 start=$SECONDS left count
+    local -a detail=()
+    local path_part root_seen=0
     SCAN_COUNT=0; SCAN_COMPLETE=0; SCAN_EVIDENCE=''
     has findmnt && has timeout && has find || { SCAN_EVIDENCE='findmnt/find/timeout unavailable'; return 1; }
     mount_data=$(findmnt -rn -o TARGET,FSTYPE 2>/dev/null) || { SCAN_EVIDENCE='mount inventory failed'; return 1; }
     while read -r target fs; do
         [[ -n $target ]] || continue
-        case "$fs" in xfs|ext2|ext3|ext4|btrfs|f2fs|vfat|exfat|ntfs|ntfs3|jfs|reiserfs|zfs) ;;
-            overlay|fuse.overlayfs) [[ $target == / ]] && ((err++)); continue;;
-            *) if [[ $target == / ]]; then ((err++)); else
-                   case "$fs" in nfs|nfs4|cifs|smb3|fuse.*|proc|sysfs|devtmpfs|tmpfs|devpts|cgroup|cgroup2|securityfs|pstore|debugfs|tracefs|configfs|hugetlbfs|mqueue|autofs|rpc_pipefs|binfmt_misc|efivarfs|selinuxfs|bpf) :;; *) ((err++));; esac
-               fi; continue;;
+        [[ $target == / ]] && root_seen=1
+        # Exclude known pseudo-filesystem trees FIRST (e.g. fusectl under /sys).
+        # Their varying filesystem types must not make a local-disk scan incomplete.
+        case "$target" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+            ((skipped++)); SCAN_EVIDENCE+="excluded virtual mount: $target ($fs)"$'\n'; continue;; esac
+        case "$fs" in
+            xfs|ext2|ext3|ext4|btrfs|f2fs|vfat|exfat|ntfs|ntfs3|jfs|reiserfs|zfs) ;;
+            nfs|nfs4|cifs|smb3|fuse.*|proc|sysfs|devtmpfs|tmpfs|devpts|cgroup|cgroup2|securityfs|pstore|debugfs|tracefs|configfs|hugetlbfs|mqueue|autofs|rpc_pipefs|binfmt_misc|efivarfs|selinuxfs|bpf|fusectl|ramfs)
+                if [[ $target == / ]]; then ((err++)); SCAN_EVIDENCE+="unscanned root: $target ($fs)"$'\n';
+                else ((skipped++)); SCAN_EVIDENCE+="excluded remote/virtual mount: $target ($fs)"$'\n'; fi
+                continue;;
+            *) ((err++)); SCAN_EVIDENCE+="unscanned unsupported filesystem: $target ($fs)"$'\n'; continue;;
         esac
-        # findmnt escapes whitespace; refuse rather than traversing the wrong location.
-        if [[ $target == *\\* || $target != /* ]]; then ((err++)); continue; fi
-        case "$target" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*) continue;; esac
-        ((n++))
+        # findmnt escapes whitespace; refuse rather than traversing the wrong path.
+        if [[ $target == *\\* || $target != /* ]]; then
+            ((err++)); SCAN_EVIDENCE+="unscanned ambiguous mount path: $target ($fs)"$'\n'; continue
+        fi
         left=$((TIME_LIMIT - (SECONDS-start)))
-        if ((left<=0)); then ((err++)); break; fi
-        # Quote unusual pathnames using GNU find -ls, cap stored evidence but count all.
-        output=$(timeout "$left" find "$target" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path "$REPORT_DIR" \) -prune -o \( "$@" \) -ls 2>/dev/null |
+        if ((left<=0)); then ((err++)); SCAN_EVIDENCE+="unscanned timeout: $target ($fs)"$'\n'; break; fi
+        ((n++))
+        detail=(); path_part=''
+        if [[ -n ${SCAN_PATHS_FILE:-} ]]; then
+            path_part=$(mktemp "$REPORT_DIR/.scan-paths.XXXXXX") || { ((err++)); SCAN_EVIDENCE+="path evidence creation failed: $target"$'\n'; continue; }
+            detail=(-fprint0 "$path_part")
+        fi
+        # GNU find -ls quotes unusual paths. Keep 80 examples but count every match;
+        # optional NUL-separated file list allows exact, safe RPM metadata checking.
+        output=$(timeout "$left" find "$target" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path "$REPORT_DIR" \) -prune -o \( "$@" \) -ls "${detail[@]}" 2>/dev/null |
             awk 'NR<=80 {print} END{printf "MATCH_COUNT=%d\n",NR}')
         rc=$?
-        local count
+        if [[ -n $path_part ]]; then
+            cat -- "$path_part" >> "$SCAN_PATHS_FILE" || ((err++))
+            rm -f -- "$path_part"
+        fi
         count=$(awk -F= '/^MATCH_COUNT=[0-9]+$/ {c=$2} END{print c+0}' <<<"$output")
         total=$((total+count))
-        SCAN_EVIDENCE+="filesystem=$target ($fs) rc=$rc"$'\n'
-        SCAN_EVIDENCE+="$output"$'\n'
-        ((rc==0)) || ((err++))
+        SCAN_EVIDENCE+="filesystem=$target ($fs) rc=$rc"$'\n'"$output"$'\n'
+        if ((rc!=0)); then ((err++)); SCAN_EVIDENCE+="incomplete traversal (rc=$rc): $target"$'\n'; fi
     done <<<"$mount_data"
+    if ((root_seen==0)); then ((err++)); SCAN_EVIDENCE+="root filesystem absent from inventory"$'\n'; fi
     SCAN_COUNT=$total
-    SCAN_EVIDENCE="검사=$desc; 지원 로컬 마운트=$n; 발견=$total; incomplete=$err (네트워크/가상 FS 제외)"$'\n'"$SCAN_EVIDENCE"
+    SCAN_EVIDENCE="검사=$desc; 지원 로컬 마운트=$n; 발견=$total; incomplete=$err; 제외=$skipped (네트워크/가상 FS 제외)"$'\n'"$SCAN_EVIDENCE"
     if ((n>0 && err==0)); then SCAN_COMPLETE=1; return 0; fi
     return 1
 }
-
-
+# Compare a path against installed RPM header metadata only (no scripts or changes).
+rpm_special_baseline() {
+    local f=$1 limit=${2:-5} actual expected mode owner mode_num raw
+    RPM_SPECIAL_RESULT=unknown
+    RPM_SPECIAL_EVIDENCE=''
+    if [[ $f == *$'\n'* || $f == *$'\t'* ]] || ! has rpm; then return 0; fi
+    actual=$(stat -Lc '%a %U:%G' -- "$f" 2>/dev/null) || return 0
+    raw=$(timeout "$limit" rpm -qf --qf '[%{FILENAMES}\t%{FILEMODES:octal}\t%{FILEUSERNAME}:%{FILEGROUPNAME}\n]' "$f" 2>/dev/null) || return 0
+    expected=$(awk -F '\t' -v p="$f" '$1==p {print $2 " " $3}' <<<"$raw")
+    [[ $expected != *$'\n'* ]] || return 0
+    read -r mode owner <<<"$expected"
+    [[ $mode =~ ^[0-7]{1,10}$ && -n $owner ]] || return 0
+    printf -v mode_num '%o' "$((8#$mode & 8#7777))"
+    RPM_SPECIAL_EVIDENCE="actual=$actual; RPM mode/owner=$mode_num $owner"
+    if [[ $actual == "$mode_num $owner" ]]; then RPM_SPECIAL_RESULT=match; else RPM_SPECIAL_RESULT=mismatch; fi
+}
 # Shared FTP, RPM and SNMP probes.
 ftp_conf() {
     FTP_CONF=''

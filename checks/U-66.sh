@@ -20,7 +20,10 @@ check_66() {
         v=$(awk '!/^[[:space:]]*(#|$)/{n++}END{print n+0}' "$f"); e+=$'\n'"$f active lines=$v"
     done
     for f in /var/log/messages /var/log/secure /var/log/audit/audit.log /var/log/journal; do
-        exists "$f" && e+=$'\n'"$f present"
+        if exists "$f"; then
+            v=$(stat -Lc '%F; %s bytes; modified=%y' -- "$f" 2>/dev/null) || v='metadata unavailable'
+            e+=$'\n'"$f: $v"
+        else e+=$'\n'"$f: absent"; fi
     done
     emit Manual "$e" '기관 정책에 필요한 인증/시스템/보안 로그 종류, 저장 기간, 영속성, 중앙 전송·감사 및 실제 기록 여부 확인. 로그 내용 자체는 저장하지 않음.'
 }

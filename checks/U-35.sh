@@ -14,7 +14,7 @@ fi
 check_35() {
     local e='' relevant=0 unknown=0 bad=0 v
     service "$FTP_RE" '21|990'
-    e+="FTP: $SERVICE_EVIDENCE"$'\n'
+    e+="FTP: $SERVICE_EVIDENCE"$'\n'"$(service_package_evidence FTP)"$'\n'
     if [[ $SERVICE_STATE == present ]]; then
         ((relevant++))
         if ftp_conf; then
@@ -25,7 +25,7 @@ check_35() {
         else ((unknown++)); fi
     elif [[ $SERVICE_STATE != absent ]]; then ((unknown++)); fi
     service '^(smb|smbd|nmb|nmbd|samba|winbind)([.@-]|$)' '139|445'
-    e+="SMB: $SERVICE_EVIDENCE"$'\n'
+    e+="SMB: $SERVICE_EVIDENCE"$'\n'"$(service_package_evidence SMB)"$'\n'
     if [[ $SERVICE_STATE == present ]]; then
         ((relevant++)); ((unknown++))
         # testparm may read config includes; only extract nonsecret guest setting counts.
@@ -36,7 +36,7 @@ check_35() {
         fi
     elif [[ $SERVICE_STATE != absent ]]; then ((unknown++)); fi
     service "$NFS_RE" '2049'
-    e+="NFS: $SERVICE_EVIDENCE"$'\n'
+    e+="NFS: $SERVICE_EVIDENCE"$'\n'"$(service_package_evidence NFS)"$'\n'
     if [[ $SERVICE_STATE == present ]]; then ((relevant++)); ((unknown++)); elif [[ $SERVICE_STATE != absent ]]; then ((unknown++)); fi
     if legacy_ambiguous; then ((unknown++)); fi
     if ((bad)); then emit Vulnerable "$e" '명시적 익명 FTP/SMB 게스트 허용 확인. NFS 매핑/exports 및 다른 공유 프로토콜도 검토.'

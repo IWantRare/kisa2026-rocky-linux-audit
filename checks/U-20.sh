@@ -11,4 +11,14 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     exec /bin/bash "$check_dir/../Run-KisaAudit.sh" --item U-20 "$@"
 fi
 # BEGIN CHECK CODE
-check_20() { audit_files 600 0 no /etc/inetd.conf /etc/xinetd.conf /etc/xinetd.d/*; }
+check_20() {
+    # File-based control is applicable if the actual config files exist.
+    local f n=0 e
+    for f in /etc/inetd.conf /etc/xinetd.conf /etc/xinetd.d/*; do exists "$f" && ((n++)); done
+    if ((n==0)); then
+        service '^(inetd|xinetd)([.@-]|$)' ''
+        e="$SERVICE_EVIDENCE"$'\n'"$(service_package_evidence inetd)"
+        if [[ $SERVICE_STATE == absent ]]; then emit 'N/A' "$e"$'\n''표준 대상 설정 파일 없음.' '대상 설정 및 표준 서비스 미사용. 비표준 설정은 별도 확인.'
+        else emit Manual "$e"$'\n''표준 설정 파일 없음.' '서비스 확인 불가 또는 사용 증거 존재. 실제 설정 경로 확인.'; fi
+    else audit_files 600 0 no /etc/inetd.conf /etc/xinetd.conf /etc/xinetd.d/*; fi
+}

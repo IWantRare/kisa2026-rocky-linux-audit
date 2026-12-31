@@ -70,6 +70,8 @@ self_test() (
     # while returning false to skip service-specific probes. Verify the saved
     # result, not only the helper function. No live service/config probe.
     local id state expected port
+    service_package_evidence() { printf '%s\n' 'synthetic package inventory'; }
+    ftp_default_accounts() { :; }
     local -a gated=(U-40 U-45 U-46 U-47 U-48 U-49 U-50 U-51 U-53 U-54 U-55 U-56 U-57 U-59 U-60 U-61)
     for state in absent unknown candidate legacy; do
         for id in "${gated[@]}"; do
@@ -77,7 +79,7 @@ self_test() (
             UNITS=''; UNIT_FILES=''; PROCS=''; SOCKETS=''
             expected=Manual
             case $state in
-                absent) expected=N/A;;
+                absent) expected=N/A; [[ $id != U-54 ]] || expected=Good;;
                 unknown) UNIT_OK=0; SOCK_OK=0; PS_OK=0;;
                 candidate)
                     case $id in
@@ -131,6 +133,85 @@ self_test() (
         fi
     done
     printf '%s\n' 'PASS: U-43 helper-only, actual daemons, enabled units, NIS+, absent and partial inventory (8 cases).'
+    # DNS helper is not a resolver daemon.
+    UNIT_OK=1; SOCK_OK=1; PS_OK=1
+    UNITS='unbound-anchor.service loaded active exited trust anchor'
+    UNIT_FILES='unbound-anchor.service enabled enabled'
+    PROCS='unbound-anchor'; SOCKETS=''
+    service "$DNS_RE" 53; [[ $SERVICE_STATE == absent ]]
+    if ! run_one U-49 >/dev/null || ! grep -Fxq 'STATUS=N/A' "$REPORT_DIR/items/U-49.txt"; then return 1; fi
+    PROCS='unbound'; service "$DNS_RE" 53; [[ $SERVICE_STATE == present ]]
+    # FTP local-account shell control is independent of daemon applicability.
+    local ftp_case ftp_fixture
+    for ftp_case in absent safe unsafe empty safe_candidate safe_legacy unknown; do
+        UNIT_OK=1; SOCK_OK=1; PS_OK=1
+        UNITS=''; UNIT_FILES=''; PROCS=''; SOCKETS=''; ftp_fixture=''
+        case $ftp_case in
+            absent) expected=N/A;;
+            safe) ftp_fixture='ftp:/sbin/nologin'; expected=Good;;
+            unsafe) ftp_fixture='ftp:/bin/bash'; expected=Vulnerable;;
+            empty) ftp_fixture='ftp:'; expected=Vulnerable;;
+            safe_candidate) ftp_fixture='ftp:/usr/bin/false'; SOCKETS='tcp LISTEN 0 128 0.0.0.0:21 0.0.0.0:*'; expected=Manual;;
+            safe_legacy) ftp_fixture='ftp:/sbin/nologin'; UNITS='xinetd.service loaded active running Xinetd'; expected=Manual;;
+            unknown) PS_OK=0; ftp_fixture='ftp:/sbin/nologin'; expected=Manual;;
+        esac
+        ftp_default_accounts() { printf '%s' "$ftp_fixture"; }
+        if ! run_one U-55 >/dev/null || ! grep -Fxq "STATUS=$expected" "$REPORT_DIR/items/U-55.txt"; then
+            printf 'FAIL: U-55 fixture %s expected %s\n' "$ftp_case" "$expected" >&2; return 1
+        fi
+    done
+    # Account evidence redacts all password fields.
+    printf '%s\n' 'alpha:x:1000:1000::/home/alpha:/bin/bash' 'beta:x:1001:1001::/home/beta:/sbin/nologin' 'gamma:x:1002:1002::/home/gamma:/bin/false' > "$tmp/passwd"
+    printf '%s\n' 'alpha:fixture_secret_hash:::::::' 'beta:!fixture_secret_hash:::::::' 'gamma::::::::' > "$tmp/shadow"
+    local inventory
+    inventory=$(account_inventory "$tmp/passwd" "$tmp/shadow")
+    [[ "$inventory" != *fixture_secret_hash* ]]
+    grep -Eq '^alpha .*password=PS$' <<<"$inventory"
+    grep -Eq '^beta .*password=LK$' <<<"$inventory"
+    grep -Eq '^gamma .*password=NP$' <<<"$inventory"
+    safe_umask 022; safe_umask 027; safe_umask 077; ! safe_umask 002; ! safe_umask 020
+    # Mount and RPM fixture probes are isolated from live system state.
+    if ! (
+        findmnt() { printf '%s\n' '/ xfs' '/boot xfs' '/sys/fs/fuse/connections fusectl' '/proc proc' '/run tmpfs'; }
+        timeout() { shift; [[ $1 == find && ( $2 == / || $2 == /boot ) ]]; }
+        if ! local_scan fixture -nouser -o -nogroup; then exit 1; fi
+        [[ $SCAN_COMPLETE == 1 && $SCAN_COUNT == 0 ]] || exit 1
+        [[ $SCAN_EVIDENCE == *'excluded virtual mount: /sys/fs/fuse/connections (fusectl)'* ]] || exit 1
+        findmnt() { printf '%s\n' '/ xfs' '/data mysteryfs'; }
+        if local_scan fixture -nouser; then exit 1; fi
+        [[ $SCAN_COMPLETE == 0 && $SCAN_EVIDENCE == *'unscanned unsupported filesystem: /data'* ]] || exit 1
+        findmnt() { printf '%s\n' '/ xfs'; }
+        timeout() { return 124; }
+        if local_scan fixture -nouser; then exit 1; fi
+        [[ $SCAN_COMPLETE == 0 && $SCAN_EVIDENCE == *'rc=124'* ]] || exit 1
+        findmnt() { printf '%s\n' '/boot xfs'; }
+        timeout() { return 0; }
+        if local_scan fixture -nouser; then exit 1; fi
+        [[ $SCAN_EVIDENCE == *'root filesystem absent'* ]] || exit 1
+        # Exercise actual find output path handling on a temporary fixture.
+        mkdir -p "$tmp/scan"
+        printf 'fixture' > "$tmp/scan/a file"
+        findmnt() { printf '%s\n' '/ xfs'; }
+        timeout() { shift; [[ $1 == find ]] || return 2; shift 2; command find "$tmp/scan" "$@"; }
+        local SCAN_PATHS_FILE="$tmp/paths" got
+        : > "$SCAN_PATHS_FILE"
+        if ! local_scan fixture -type f; then exit 1; fi
+        [[ $SCAN_COUNT == 1 && $SCAN_COMPLETE == 1 ]] || exit 1
+        IFS= read -r -d '' got < "$SCAN_PATHS_FILE" || exit 1
+        [[ $got == "$tmp/scan/a file" ]] || exit 1
+        rpm() { :; }
+        stat() { printf '%s\n' '4755 root:root'; }
+        timeout() { printf '%s\t%s\t%s\n' '/fixture/a file' '0104755' 'root:root'; }
+        rpm_special_baseline '/fixture/a file'
+        [[ $RPM_SPECIAL_RESULT == match ]] || exit 1
+        stat() { printf '%s\n' '4750 root:root'; }
+        rpm_special_baseline '/fixture/a file'
+        [[ $RPM_SPECIAL_RESULT == mismatch ]] || exit 1
+        timeout() { return 1; }
+        rpm_special_baseline '/fixture/a file'
+        [[ $RPM_SPECIAL_RESULT == unknown ]] || exit 1
+    ); then printf '%s\n' 'FAIL: mount/RPM fixture' >&2; return 1; fi
+    printf '%s\n' 'PASS: DNS helper, 7 FTP account cases, account redaction, umask, mount coverage/timeouts/path capture and RPM metadata fixtures.'
     # A genuine unexpected nonzero exit must remain Error.
     check_01() { emit Good "synthetic evidence" "synthetic review"; return 7; }
     run_one U-01 >/dev/null || return 1

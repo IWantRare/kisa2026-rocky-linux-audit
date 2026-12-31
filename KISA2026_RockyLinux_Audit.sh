@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KISA2026 Rocky Linux read-only assessment v1.1.2
+# KISA2026 Rocky Linux read-only assessment v1.2.0
 # Independent implementation from KISA 2026 guide, Chapter 01, pp.12-171.
 # https://www.kisa.or.kr/2060204/form?postSeq=22
 # No remediation, package installation, network scanning or configuration changes.
@@ -11,7 +11,7 @@ ORIGINAL_PATH=$PATH
 # Use known system search paths for audit commands; report original PATH separately.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-VERSION=1.1.2
+VERSION=1.2.0
 TIME_LIMIT=180
 OUTPUT_BASE="$PWD/results"
 SELECTED=()
@@ -174,7 +174,7 @@ service() {
 SSH_RE='^(sshd|ssh)([.@-]|$)'
 FTP_RE='^(vsftpd|proftpd|pure-ftpd|ftpd|ftp)([.@-]|$)'
 MAIL_RE='^(postfix|sendmail|exim|smtpd)([.@-]|$)'
-DNS_RE='^(named|bind9|unbound|dnsmasq|coredns|pdns)([.@-]|$)'
+DNS_RE='^(named|bind9|dnsmasq|coredns|pdns)([.@-]|$)|^unbound([.@]|$)' # exclude unbound-anchor and other helpers
 NFS_RE='^(nfs-server|nfs-kernel-server|nfsd|rpc.mountd)([.@-]|$)'
 SNMP_RE='^(snmpd|snmptrapd)([.@-]|$)'
 R_RE='^(rsh|rlogin|rexec|in.rshd|in.rlogind|in.rexecd|rsyncd|rsync)([.@-]|$)'
@@ -197,17 +197,43 @@ service_check() {
       *) emit Manual "$label: $e" '서비스 식별 또는 활성 상태를 확정할 수 없음.';;
     esac
 }
+# Standard package inventory is supplemental evidence, not proof of runtime use.
+service_package_evidence() {
+    local label=$1
+    local -a pkgs
+    case $label in
+        NFS) pkgs=(nfs-utils rpcbind);;
+        메일) pkgs=(postfix sendmail exim);;
+        DNS) pkgs=(bind unbound dnsmasq coredns pdns);;
+        FTP) pkgs=(vsftpd proftpd pure-ftpd);;
+        SMB) pkgs=(samba samba-common);;
+        SNMP) pkgs=(net-snmp);;
+        inetd) pkgs=(xinetd inetd);;
+        *) return 0;;
+    esac
+    if ! has rpm; then printf 'RPM inventory unavailable\n'; return 0; fi
+    # rpm exits nonzero for missing packages; preserve the actual messages.
+    local out rc
+    rc=0; out=$(timeout 8 rpm -q "${pkgs[@]}" 2>&1) || rc=$?
+    printf '표준 패키지 조회 (rc=%s; 설치 여부 증거, 미사용과 별개):\n%s\n' "$rc" "${out:-조회 결과 없음}"
+}
 # Return success when a service-dependent check should continue.
-# False indicates a completed N/A or Manual result: callers must use || return 0.
+# False means a result has already been emitted; callers use || return 0.
 applicable() {
-    local pattern=$1 ports=$2 label=$3 legacy=${4:-no}
+    local pattern=$1 ports=$2 label=$3 legacy=${4:-no} absent_result=${5:-N/A}
     service "$pattern" "$ports"
-    local state=$SERVICE_STATE e=$SERVICE_EVIDENCE
+    local state=$SERVICE_STATE e="$SERVICE_EVIDENCE"$'\n'"$(service_package_evidence "$label")"
     if [[ $state == absent && $legacy == yes ]] && legacy_ambiguous; then
         emit Manual "$label: $e; inetd/xinetd 활성 또는 확인 불가" '실제 서비스 구성 추가 확인.'; return 1
     fi
     case $state in
-      absent) emit 'N/A' "$label: $e" '표준 대상 서비스 활성/부팅 활성 증거 없음.'; return 1;;
+      absent)
+        if [[ $absent_result == Good ]]; then
+            emit Good "$label: $e" '표준 대상 서비스 비활성화/미사용 증거 확인. 비표준 구성은 별도 확인.'
+        else
+            emit 'N/A' "$label: $e" '표준 대상 서비스 활성/부팅 활성 증거 없음. 설치 여부 및 운영 정책과 함께 해석.'
+        fi
+        return 1;;
       unknown|candidate) emit Manual "$label: $e" '서비스/포트 식별 또는 수집 상태 확인.'; return 1;;
       *) SERVICE_EVIDENCE=$e; SERVICE_STATE=$state; return 0;;
     esac
@@ -240,46 +266,96 @@ sshval() { awk -v k="$1" '$1==k {$1="";sub(/^ /,"");print;exit}' <<<"$SSH_OUT"; 
 login_users() {
     awk -F: '($1=="root" || ($7!="" && $7 !~ /(^|\/)(nologin|false|sync|shutdown|halt)$/)) {print $1 ":" $3 ":" $4 ":" $6 ":" $7}' /etc/passwd
 }
+# Report only coarse password state, never any shadow hash or key material.
+account_inventory() {
+    local passwd_file=${1:-/etc/passwd} shadow_file=${2:-/etc/shadow}
+    [[ -r $passwd_file ]] || return 1
+    if [[ ! -r $shadow_file || ! -s $shadow_file ]]; then
+        awk -F: '{print $1 " uid=" $3 " gid=" $4 " shell=" $7 " password=unknown"}' "$passwd_file"
+        return
+    fi
+    awk -F: 'NR==FNR {s[$1]=($2==""?"NP":($2~/^[!*]/?"LK":"PS")); next}
+        {print $1 " uid=" $3 " gid=" $4 " shell=" $7 " password=" (($1 in s)?s[$1]:"unknown")}' "$shadow_file" "$passwd_file"
+}
+ftp_default_accounts() {
+    [[ -r /etc/passwd ]] || return 1
+    awk -F: '$1=="ftp" || $1=="anonymous" {print $1 ":" $7}' /etc/passwd
+}
+# Evaluate actual octal mask bits, not arithmetic comparison.
+safe_umask() { [[ "$1" =~ ^[0-7]{1,4}$ ]] && (( (8#$1 & 8#022) == 8#022 )); }
 # Find only supported mounted local filesystems. Limit each entire scan using timeout.
 # No traversal of proc/sys/dev, remote fs, or the created output directory.
 local_scan() {
     local desc=$1; shift
-    local mount_data target fs output rc total=0 err=0 n=0 start=$SECONDS left
+    local mount_data target fs output rc total=0 err=0 n=0 skipped=0 start=$SECONDS left count
+    local -a detail=()
+    local path_part root_seen=0
     SCAN_COUNT=0; SCAN_COMPLETE=0; SCAN_EVIDENCE=''
     has findmnt && has timeout && has find || { SCAN_EVIDENCE='findmnt/find/timeout unavailable'; return 1; }
     mount_data=$(findmnt -rn -o TARGET,FSTYPE 2>/dev/null) || { SCAN_EVIDENCE='mount inventory failed'; return 1; }
     while read -r target fs; do
         [[ -n $target ]] || continue
-        case "$fs" in xfs|ext2|ext3|ext4|btrfs|f2fs|vfat|exfat|ntfs|ntfs3|jfs|reiserfs|zfs) ;;
-            overlay|fuse.overlayfs) [[ $target == / ]] && ((err++)); continue;;
-            *) if [[ $target == / ]]; then ((err++)); else
-                   case "$fs" in nfs|nfs4|cifs|smb3|fuse.*|proc|sysfs|devtmpfs|tmpfs|devpts|cgroup|cgroup2|securityfs|pstore|debugfs|tracefs|configfs|hugetlbfs|mqueue|autofs|rpc_pipefs|binfmt_misc|efivarfs|selinuxfs|bpf) :;; *) ((err++));; esac
-               fi; continue;;
+        [[ $target == / ]] && root_seen=1
+        # Exclude known pseudo-filesystem trees FIRST (e.g. fusectl under /sys).
+        # Their varying filesystem types must not make a local-disk scan incomplete.
+        case "$target" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+            ((skipped++)); SCAN_EVIDENCE+="excluded virtual mount: $target ($fs)"$'\n'; continue;; esac
+        case "$fs" in
+            xfs|ext2|ext3|ext4|btrfs|f2fs|vfat|exfat|ntfs|ntfs3|jfs|reiserfs|zfs) ;;
+            nfs|nfs4|cifs|smb3|fuse.*|proc|sysfs|devtmpfs|tmpfs|devpts|cgroup|cgroup2|securityfs|pstore|debugfs|tracefs|configfs|hugetlbfs|mqueue|autofs|rpc_pipefs|binfmt_misc|efivarfs|selinuxfs|bpf|fusectl|ramfs)
+                if [[ $target == / ]]; then ((err++)); SCAN_EVIDENCE+="unscanned root: $target ($fs)"$'\n';
+                else ((skipped++)); SCAN_EVIDENCE+="excluded remote/virtual mount: $target ($fs)"$'\n'; fi
+                continue;;
+            *) ((err++)); SCAN_EVIDENCE+="unscanned unsupported filesystem: $target ($fs)"$'\n'; continue;;
         esac
-        # findmnt escapes whitespace; refuse rather than traversing the wrong location.
-        if [[ $target == *\\* || $target != /* ]]; then ((err++)); continue; fi
-        case "$target" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*) continue;; esac
-        ((n++))
+        # findmnt escapes whitespace; refuse rather than traversing the wrong path.
+        if [[ $target == *\\* || $target != /* ]]; then
+            ((err++)); SCAN_EVIDENCE+="unscanned ambiguous mount path: $target ($fs)"$'\n'; continue
+        fi
         left=$((TIME_LIMIT - (SECONDS-start)))
-        if ((left<=0)); then ((err++)); break; fi
-        # Quote unusual pathnames using GNU find -ls, cap stored evidence but count all.
-        output=$(timeout "$left" find "$target" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path "$REPORT_DIR" \) -prune -o \( "$@" \) -ls 2>/dev/null |
+        if ((left<=0)); then ((err++)); SCAN_EVIDENCE+="unscanned timeout: $target ($fs)"$'\n'; break; fi
+        ((n++))
+        detail=(); path_part=''
+        if [[ -n ${SCAN_PATHS_FILE:-} ]]; then
+            path_part=$(mktemp "$REPORT_DIR/.scan-paths.XXXXXX") || { ((err++)); SCAN_EVIDENCE+="path evidence creation failed: $target"$'\n'; continue; }
+            detail=(-fprint0 "$path_part")
+        fi
+        # GNU find -ls quotes unusual paths. Keep 80 examples but count every match;
+        # optional NUL-separated file list allows exact, safe RPM metadata checking.
+        output=$(timeout "$left" find "$target" -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path "$REPORT_DIR" \) -prune -o \( "$@" \) -ls "${detail[@]}" 2>/dev/null |
             awk 'NR<=80 {print} END{printf "MATCH_COUNT=%d\n",NR}')
         rc=$?
-        local count
+        if [[ -n $path_part ]]; then
+            cat -- "$path_part" >> "$SCAN_PATHS_FILE" || ((err++))
+            rm -f -- "$path_part"
+        fi
         count=$(awk -F= '/^MATCH_COUNT=[0-9]+$/ {c=$2} END{print c+0}' <<<"$output")
         total=$((total+count))
-        SCAN_EVIDENCE+="filesystem=$target ($fs) rc=$rc"$'\n'
-        SCAN_EVIDENCE+="$output"$'\n'
-        ((rc==0)) || ((err++))
+        SCAN_EVIDENCE+="filesystem=$target ($fs) rc=$rc"$'\n'"$output"$'\n'
+        if ((rc!=0)); then ((err++)); SCAN_EVIDENCE+="incomplete traversal (rc=$rc): $target"$'\n'; fi
     done <<<"$mount_data"
+    if ((root_seen==0)); then ((err++)); SCAN_EVIDENCE+="root filesystem absent from inventory"$'\n'; fi
     SCAN_COUNT=$total
-    SCAN_EVIDENCE="검사=$desc; 지원 로컬 마운트=$n; 발견=$total; incomplete=$err (네트워크/가상 FS 제외)"$'\n'"$SCAN_EVIDENCE"
+    SCAN_EVIDENCE="검사=$desc; 지원 로컬 마운트=$n; 발견=$total; incomplete=$err; 제외=$skipped (네트워크/가상 FS 제외)"$'\n'"$SCAN_EVIDENCE"
     if ((n>0 && err==0)); then SCAN_COMPLETE=1; return 0; fi
     return 1
 }
-
-
+# Compare a path against installed RPM header metadata only (no scripts or changes).
+rpm_special_baseline() {
+    local f=$1 limit=${2:-5} actual expected mode owner mode_num raw
+    RPM_SPECIAL_RESULT=unknown
+    RPM_SPECIAL_EVIDENCE=''
+    if [[ $f == *$'\n'* || $f == *$'\t'* ]] || ! has rpm; then return 0; fi
+    actual=$(stat -Lc '%a %U:%G' -- "$f" 2>/dev/null) || return 0
+    raw=$(timeout "$limit" rpm -qf --qf '[%{FILENAMES}\t%{FILEMODES:octal}\t%{FILEUSERNAME}:%{FILEGROUPNAME}\n]' "$f" 2>/dev/null) || return 0
+    expected=$(awk -F '\t' -v p="$f" '$1==p {print $2 " " $3}' <<<"$raw")
+    [[ $expected != *$'\n'* ]] || return 0
+    read -r mode owner <<<"$expected"
+    [[ $mode =~ ^[0-7]{1,10}$ && -n $owner ]] || return 0
+    printf -v mode_num '%o' "$((8#$mode & 8#7777))"
+    RPM_SPECIAL_EVIDENCE="actual=$actual; RPM mode/owner=$mode_num $owner"
+    if [[ $actual == "$mode_num $owner" ]]; then RPM_SPECIAL_RESULT=match; else RPM_SPECIAL_RESULT=mismatch; fi
+}
 # Shared FTP, RPM and SNMP probes.
 ftp_conf() {
     FTP_CONF=''
@@ -470,7 +546,9 @@ check_06() {
 
 # U-07.sh
 check_07() {
-    emit Manual "$(awk -F: '{printf "%s uid=%s shell=%s\n",$1,$3,$7}' /etc/passwd)" '업무에 불필요한 계정은 담당자가 식별. 시스템·서비스 계정 존재 자체는 취약이 아님.'
+    local e
+    if ! e=$(account_inventory); then emit Error '로컬 계정 목록을 읽지 못함.' '권한 및 계정 DB 확인.'; return 0; fi
+    emit Manual "$e" '로컬 계정과 비밀번호 상태(PS=설정, LK=잠금, NP=미설정)를 확인. 잠금이 모든 인증수단 차단을 보장하지 않으며, 계정의 업무 필요성은 담당자 확인. 비밀번호 해시 미기록.'
 }
 
 # U-08.sh
@@ -497,10 +575,11 @@ check_10() {
 
 # U-11.sh
 check_11() {
-    local e
-    e=$(awk -F: '$1 ~ /^(daemon|bin|sys|adm|listen|nobody|nobody4|noaccess|diag|operator|games|mail|lp|ftp|sshd|apache|chrony|postfix|rpc|rpcuser|named|tss|polkitd)$/ && $7 !~ /(^|\/)(nologin|false)$/ {print $1 " shell=" $7}' /etc/passwd)
-    if [[ -n $e ]]; then emit Vulnerable "$e" '일반적으로 대화형 로그인이 필요 없는 계정의 쉘 확인. 승인된 역할 예외 별도 검토.'
-    else emit Manual '대표 비로그인 시스템 계정에서 부적절한 쉘 미관찰.' '기타 서비스 계정의 실제 로그온 필요성 검토.'; fi
+    local e bad
+    e=$(account_inventory) || { emit Error '계정 정보 수집 실패.' '권한 확인.'; return 0; }
+    bad=$(awk -F: '$1 ~ /^(daemon|bin|sys|adm|listen|nobody|nobody4|noaccess|diag|operator|games|mail|lp|ftp|sshd|apache|chrony|postfix|rpc|rpcuser|named|tss|polkitd)$/ && $7 !~ /(^|\/)(nologin|false)$/ {print $1 " shell=" $7}' /etc/passwd)
+    if [[ -n $bad ]]; then emit Vulnerable "$bad"$'\n'"$e" '대표 비로그인 계정의 부적절한 Shell 발견. 승인된 역할 예외 별도 확인.'
+    else emit Manual "$e" '대표 비로그인 계정에 부적절한 Shell 미관찰. sync/shutdown/halt 등 기본 기능 계정과 기타 서비스 계정의 로그인 필요성 및 예외 확인.'; fi
 }
 
 # U-12.sh
@@ -556,25 +635,43 @@ check_13() {
 
 # U-14.sh
 check_14() {
-    local entry e='' bad=0 unknown=0 info u m f
-    # Audit invoking PATH without loading or executing untrusted shell startup files.
+    local entry e='' bad=0 unknown=0 info u m f root_home parent ancestor
+    local -a parts
+    root_home=$(awk -F: '$1=="root" {print $6;exit}' /etc/passwd)
+    if [[ $root_home == /* && -d $root_home ]] && info=$(meta_for_file "$root_home"); then
+        read -r u m <<<"$info"
+        e+="root 홈 $root_home uid=$u mode=$m"$'\n'
+        if [[ $u != 0 ]] || [[ ! $m =~ ^[0-7]{1,4}$ ]] || (( (8#$m & 8#022) != 0 )); then ((bad++)); fi
+    else ((unknown++)); e+="root 홈 확인 불가: ${root_home:-unset}"$'\n'; fi
+    # Audit invoking PATH without executing shell startup files.
+    e+="호출 PATH=$ORIGINAL_PATH"$'\n'
     IFS=: read -r -a parts <<<"$ORIGINAL_PATH"
-    [[ $ORIGINAL_PATH == :* || $ORIGINAL_PATH == *: || $ORIGINAL_PATH == *::* ]] && ((bad++))
+    [[ -z $ORIGINAL_PATH || $ORIGINAL_PATH == :* || $ORIGINAL_PATH == *: || $ORIGINAL_PATH == *::* ]] && { ((bad++)); e+='빈 PATH 요소 발견 (현재 디렉터리 참조)'$'\n'; }
     for entry in "${parts[@]}"; do
         if [[ $entry != /* ]]; then ((bad++)); e+="relative/empty PATH member: $entry"$'\n'; continue; fi
-        [[ -d $entry ]] || { ((unknown++)); e+="missing PATH directory: $entry"$'\n'; continue; }
+        if [[ ! -d $entry ]]; then
+            ((unknown++)); e+="missing/non-directory PATH: $entry"$'\n'
+            parent=${entry%/*}; parent=${parent:-/}
+            if [[ -d $parent ]] && info=$(meta_for_file "$parent"); then
+                read -r u m <<<"$info"; e+="  parent=$parent uid=$u mode=$m"$'\n'
+                if [[ $u != 0 ]] || [[ ! $m =~ ^[0-7]{1,4}$ ]] || (( (8#$m & 8#022) != 0 )); then ((bad++)); fi
+            fi
+            continue
+        fi
         info=$(meta_for_file "$entry") || { ((unknown++)); continue; }
         read -r u m <<<"$info"
         e+="$entry uid=$u mode=$m"$'\n'
-        if [[ $u != 0 ]] || ! mode_allowed "$m" 755; then ((bad++)); fi
+        if [[ $u != 0 ]] || [[ ! $m =~ ^[0-7]{1,4}$ ]] || (( (8#$m & 8#022) != 0 )); then ((bad++)); fi
+        if has namei; then ancestor=$(timeout 3 namei -l -- "$entry" 2>/dev/null) && e+="$ancestor"$'\n' || :; fi
     done
-    for f in /etc/profile /etc/bashrc /etc/profile.d/*.sh /root/.bash_profile /root/.bashrc /root/.profile; do
+    local -a profiles=(/etc/profile /etc/bashrc /etc/profile.d/*.sh)
+    [[ $root_home == /* ]] && profiles+=("$root_home/.bash_profile" "$root_home/.bashrc" "$root_home/.profile")
+    for f in "${profiles[@]}"; do
         [[ -f $f && -r $f ]] || continue
-        # Count references but do not source. Dynamic PATH exports may need review.
         if grep -Eq '^[[:space:]]*([^#].*)?(PATH[[:space:]]*=|path[[:space:]]*=)' "$f"; then e+="$f contains PATH assignment"$'\n'; fi
     done
-    if ((bad)); then emit Vulnerable "$e" '실행 중 PATH에 상대경로/쓰기 가능한 경로 또는 비-root 소유 경로 확인.'
-    else emit Manual "$e" '현재 PATH만 정적 점검. root의 실제 로그인 PATH와 초기화 파일 및 상위 디렉터리 권한 확인.'; fi
+    if ((bad)); then emit Vulnerable "$e" '현재 PATH/root 홈의 상대·빈 경로 또는 비인가 쓰기/비-root 소유 확인. KISA보다 엄격하게 마지막 현재 디렉터리도 금지하는 추가 보호 기준.'
+    else emit Manual "$e" '현재 PATH/root 홈 소유권·쓰기 권한 증거 확인. 누락된 경로의 상위 디렉터리, 로그인 환경/초기화 파일 및 ACL 별도 검토.'; fi
 }
 
 # U-15.sh
@@ -623,7 +720,17 @@ check_18() { audit_files 400 0 yes /etc/shadow; }
 check_19() { audit_files 644 0 yes /etc/hosts; }
 
 # U-20.sh
-check_20() { audit_files 600 0 no /etc/inetd.conf /etc/xinetd.conf /etc/xinetd.d/*; }
+check_20() {
+    # File-based control is applicable if the actual config files exist.
+    local f n=0 e
+    for f in /etc/inetd.conf /etc/xinetd.conf /etc/xinetd.d/*; do exists "$f" && ((n++)); done
+    if ((n==0)); then
+        service '^(inetd|xinetd)([.@-]|$)' ''
+        e="$SERVICE_EVIDENCE"$'\n'"$(service_package_evidence inetd)"
+        if [[ $SERVICE_STATE == absent ]]; then emit 'N/A' "$e"$'\n''표준 대상 설정 파일 없음.' '대상 설정 및 표준 서비스 미사용. 비표준 설정은 별도 확인.'
+        else emit Manual "$e"$'\n''표준 설정 파일 없음.' '서비스 확인 불가 또는 사용 증거 존재. 실제 설정 경로 확인.'; fi
+    else audit_files 600 0 no /etc/inetd.conf /etc/xinetd.conf /etc/xinetd.d/*; fi
+}
 
 # U-21.sh
 check_21() {
@@ -641,10 +748,28 @@ check_22() {
 
 # U-23.sh
 check_23() {
-    local_scan 'SUID/SGID 실행 파일 후보' -type f -perm /6000 || :
-    if ((SCAN_COUNT>0)); then emit Manual "$SCAN_EVIDENCE" '필수 su/passwd 등 정상 파일과 불필요한 특수 권한 구분. Sticky bit 정상 활용(/tmp 등) 및 승인 기준 확인.'
-    elif ((SCAN_COMPLETE)); then emit Good "$SCAN_EVIDENCE" '검사 범위에서 SUID/SGID 파일 없음.'
-    else emit Manual "$SCAN_EVIDENCE" '미완료 범위 재점검.'; fi
+    local SCAN_PATHS_FILE f detail='' n=0 matches=0 mismatches=0 unknown=0 start=$SECONDS left
+    SCAN_PATHS_FILE=$(mktemp "$REPORT_DIR/.u23-paths.XXXXXX") || { emit Error '파일 증적 준비 실패.' '결과 디렉터리 확인.'; return 0; }
+    local_scan 'SUID/SGID/Sticky bit 일반 파일 후보' -type f -perm /7000 || :
+    start=$SECONDS
+    while IFS= read -r -d '' f; do
+        ((n++))
+        left=$((60 - (SECONDS-start)))
+        if ((n>100 || left<=0)); then detail+="RPM 확인 한도 초과: 나머지 파일 별도 확인"$'\n'; break; fi
+        ((left>5)) && left=5
+        rpm_special_baseline "$f" "$left"
+        case $RPM_SPECIAL_RESULT in
+            match) ((matches++));;
+            mismatch) ((mismatches++));;
+            *) ((unknown++));;
+        esac
+        printf -v detail '%s%s: RPM=%s %s\n' "$detail" "$(printf '%q' "$f")" "$RPM_SPECIAL_RESULT" "$RPM_SPECIAL_EVIDENCE"
+    done < "$SCAN_PATHS_FILE"
+    rm -f -- "$SCAN_PATHS_FILE"
+    local e="$SCAN_EVIDENCE"$'\n'"RPM 기본 모드/소유자 비교: 일치=$matches, 불일치=$mismatches, 확인 불가=$unknown, 미확인/한도=$((SCAN_COUNT-matches-mismatches-unknown))"$'\n'"$detail"
+    if ((SCAN_COUNT>0)); then emit Manual "$e" '일치해도 파일 내용 무결성 및 특수 권한의 업무상 필요성, 승인 여부 별도 확인. 필요 시 rpm -Vf --noscripts <파일> 사용. Sticky 디렉터리(/tmp 등) 정상 사용과 구분.'
+    elif ((SCAN_COMPLETE)); then emit Good "$e" '검사 범위에서 SUID/SGID/Sticky 일반 파일 없음.'
+    else emit Manual "$e" '미완료 범위 재점검.'; fi
 }
 
 # U-24.sh
@@ -707,13 +832,25 @@ check_27() {
 
 # U-28.sh
 check_28() {
-    local e='' v
+    local e='' v zones zone
+    if has systemctl; then
+        v=$(timeout 5 systemctl is-enabled firewalld.service 2>/dev/null) || :
+        e+="firewalld boot state=${v:-unknown}"$'\n'
+    fi
     if has firewall-cmd && has systemctl && systemctl is-active --quiet firewalld.service; then
         v=$(timeout 10 firewall-cmd --state 2>/dev/null) && e+="firewalld=$v"$'\n' || e+='firewalld 상태 확인 불가/미실행'$'\n'
         if [[ $v == running ]]; then
-            v=$(timeout 10 firewall-cmd --get-active-zones 2>/dev/null) && e+="active zones: $v"$'\n'
+            if zones=$(timeout 10 firewall-cmd --get-active-zones 2>/dev/null); then
+                e+="active zones: $zones"$'\n'
+                while IFS= read -r zone; do
+                    [[ -n $zone ]] || continue
+                    if v=$(timeout 10 firewall-cmd --zone="$zone" --list-all 2>/dev/null); then e+="runtime zone $zone:"$'\n'"$v"$'\n'; else e+="runtime zone $zone: unavailable"$'\n'; fi
+                    if v=$(timeout 10 firewall-cmd --permanent --zone="$zone" --list-all 2>/dev/null); then e+="permanent zone $zone:"$'\n'"$v"$'\n'; else e+="permanent zone $zone: unavailable"$'\n'; fi
+                done < <(awk '/^[^[:space:]]/{print $1}' <<<"$zones")
+            fi
         fi
     fi
+    if ((SOCK_OK)); then e+="listening ports:"$'\n'"${SOCKETS:-none}"$'\n'; else e+="listening port inventory unavailable"$'\n'; fi
     # Limit to rule summary. Never flush/load rules.
     if has nft; then v=$(timeout 10 nft list tables 2>/dev/null) && e+="nftables tables: ${v:-none}"$'\n'; fi
     if has iptables && [[ -s /proc/net/ip_tables_names ]]; then v=$(timeout 10 iptables -S 2>/dev/null | awk '/^-P /{print}') && e+="IPv4 chain policies: ${v:-none}"$'\n'; fi
@@ -729,17 +866,30 @@ check_29() {
 
 # U-30.sh
 check_30() {
-    local v f e="호출 당시 umask=$ORIGINAL_UMASK; login.defs UMASK=$(kv UMASK /etc/login.defs)"$'\n'
+    local v f mask login_mask weak=0
+    login_mask=$(kv UMASK /etc/login.defs)
+    local e="호출 당시 umask=$ORIGINAL_UMASK; login.defs UMASK=${login_mask:-unset}"$'\n'
+    if [[ $login_mask =~ ^[0-7]{1,4}$ ]] && ! safe_umask "$login_mask"; then
+        e+="login.defs: baseline weaker than 022"$'\n'; ((weak++))
+    fi
     local n=0 u uid gid home shell
     local -a paths=(/etc/profile /etc/bashrc /etc/profile.d/*.sh /etc/csh.cshrc /etc/csh.login)
     while IFS=: read -r u uid gid home shell; do [[ $home == /* && $home != / ]] && paths+=("$home/.bash_profile" "$home/.bashrc" "$home/.profile"); done < <(login_users)
     for f in "${paths[@]}"; do
         [[ -r $f && -f $f ]] || continue
         v=$(awk '!/^[[:space:]]*#/ && /^[[:space:]]*umask[[:space:]]+[0-7]+[[:space:]]*(#.*)?$/ {print $2}' "$f" | paste -sd, -)
-        [[ -n $v ]] && { ((n++)); e+="$f explicit umask=$v"$'\n'; }
+        if [[ -n $v ]]; then
+            ((n++)); e+="$f explicit umask=$v"$'\n'
+            local -a masks
+            IFS=, read -r -a masks <<<"$v"
+            for mask in "${masks[@]}"; do
+                if ! safe_umask "$mask"; then ((weak++)); e+="  weaker-than-022 candidate: $mask (conditional precedence needs review)"$'\n'; fi
+            done
+        fi
     done
-    if [[ $ORIGINAL_UMASK =~ ^[0-7]{1,4}$ ]] && (( (8#$ORIGINAL_UMASK & 8#022) != 8#022 )); then emit Vulnerable "$e" '현재 호출 환경이 group/other 쓰기 차단 022를 충족하지 않음. 프로필의 실제 적용 별도 확인.'
-    else emit Manual "$e" '현재 umask와 실제 로그인/서비스별 초기화 우선순위 확인. 현재 실행 환경만으로 전체 사용자 설정을 양호 처리하지 않음.'; fi
+    e+="weak mask candidates=$weak"$'\n'
+    if [[ $ORIGINAL_UMASK =~ ^[0-7]{1,4}$ ]] && ! safe_umask "$ORIGINAL_UMASK"; then emit Vulnerable "$e" '현재 호출 환경이 group/other 쓰기 차단 022를 충족하지 않음. 프로필의 실제 적용 별도 확인.'
+    else emit Manual "$e" '현재 umask와 실제 로그인/서비스별 초기화 우선순위 확인. 개인 그룹 조건의 002 등 약한 후보는 사용자 생성 후 재점검. 현재 실행 환경만으로 전체 사용자 설정을 양호 처리하지 않음.'; fi
 }
 
 # U-31.sh
@@ -785,7 +935,7 @@ check_34() { service_check '^(finger|fingerd|in.fingerd)([.@-]|$)' '79' banned F
 check_35() {
     local e='' relevant=0 unknown=0 bad=0 v
     service "$FTP_RE" '21|990'
-    e+="FTP: $SERVICE_EVIDENCE"$'\n'
+    e+="FTP: $SERVICE_EVIDENCE"$'\n'"$(service_package_evidence FTP)"$'\n'
     if [[ $SERVICE_STATE == present ]]; then
         ((relevant++))
         if ftp_conf; then
@@ -796,7 +946,7 @@ check_35() {
         else ((unknown++)); fi
     elif [[ $SERVICE_STATE != absent ]]; then ((unknown++)); fi
     service '^(smb|smbd|nmb|nmbd|samba|winbind)([.@-]|$)' '139|445'
-    e+="SMB: $SERVICE_EVIDENCE"$'\n'
+    e+="SMB: $SERVICE_EVIDENCE"$'\n'"$(service_package_evidence SMB)"$'\n'
     if [[ $SERVICE_STATE == present ]]; then
         ((relevant++)); ((unknown++))
         # testparm may read config includes; only extract nonsecret guest setting counts.
@@ -807,7 +957,7 @@ check_35() {
         fi
     elif [[ $SERVICE_STATE != absent ]]; then ((unknown++)); fi
     service "$NFS_RE" '2049'
-    e+="NFS: $SERVICE_EVIDENCE"$'\n'
+    e+="NFS: $SERVICE_EVIDENCE"$'\n'"$(service_package_evidence NFS)"$'\n'
     if [[ $SERVICE_STATE == present ]]; then ((relevant++)); ((unknown++)); elif [[ $SERVICE_STATE != absent ]]; then ((unknown++)); fi
     if legacy_ambiguous; then ((unknown++)); fi
     if ((bad)); then emit Vulnerable "$e" '명시적 익명 FTP/SMB 게스트 허용 확인. NFS 매핑/exports 및 다른 공유 프로토콜도 검토.'
@@ -988,7 +1138,8 @@ check_53() {
 
 # U-54.sh
 check_54() {
-    applicable "$FTP_RE" '21|990' FTP yes || return 0
+    # KISA p.131: plaintext FTP not active -> Good (not N/A).
+    applicable "$FTP_RE" '21|990' FTP yes Good || return 0
     local e=$SERVICE_EVIDENCE v localp anonp anon
     if ftp_conf; then
         v=$(kv ssl_enable "$FTP_CONF"); localp=$(kv force_local_logins_ssl "$FTP_CONF")
@@ -1001,10 +1152,24 @@ check_54() {
 
 # U-55.sh
 check_55() {
-    applicable "$FTP_RE" '21|990' FTP yes || return 0
-    local candidates
-    candidates=$(awk -F: '$1=="ftp" || $1=="anonymous" {print $1" shell="$7}' /etc/passwd)
-    emit Manual "$SERVICE_EVIDENCE"$'\n'"${candidates:-기본 FTP 이름의 로컬 계정 없음}" '실제 FTP 허용 사용자(가상 계정 포함)를 식별하여 false/nologin 쉘인지 확인.'
+    # KISA p.134: the local FTP default account is relevant even without a daemon.
+    local candidates name shell bad=0 e state
+    if ! candidates=$(ftp_default_accounts); then emit Error '로컬 FTP 계정 정보 수집 실패.' 'passwd 파일 확인.'; return 0; fi
+    service "$FTP_RE" '21|990'
+    state=$SERVICE_STATE; e="$SERVICE_EVIDENCE"$'\n'"$(service_package_evidence FTP)"
+    if [[ -n $candidates ]]; then
+        while IFS=: read -r name shell; do
+            e+=$'\n'"$name shell=${shell:-unset}"
+            case "$shell" in /sbin/nologin|/usr/sbin/nologin|/bin/false|/usr/bin/false) ;; *) ((bad++));; esac
+        done <<<"$candidates"
+        if ((bad)); then emit Vulnerable "$e" 'FTP 기본 로컬 계정에 비로그인 Shell 미설정.'; return 0; fi
+        if [[ $state == absent ]] && ! legacy_ambiguous; then
+            emit Good "$e" 'FTP 기본 로컬 계정의 false/nologin 확인. 표준 FTP 서버 미사용.'; return 0
+        fi
+        emit Manual "$e" 'FTP 기본 로컬 계정의 false/nologin 확인. 실제 FTP 사용자/가상 계정 또는 비표준 활성 경로 확인.'; return 0
+    fi
+    if [[ $state == absent ]] && ! legacy_ambiguous; then emit 'N/A' "$e" '기본 FTP 로컬 계정 없음 및 표준 FTP 서비스 미사용.'
+    else emit Manual "$e" '기본 FTP 로컬 계정 없음. 실제 FTP 기본/가상 계정 및 활성 상태 확인.'; fi
 }
 
 # U-56.sh
@@ -1101,15 +1266,19 @@ check_64() {
 
 # U-65.sh
 check_65() {
-    local e='' sync='' tracking=''; service '^(chronyd|ntpd|systemd-timesyncd)([.@-]|$)' '123'
+    local e='' sync='' tracking='' zone='' sources=''; service '^(chronyd|ntpd|systemd-timesyncd)([.@-]|$)' '123'
     local state=$SERVICE_STATE; e="$SERVICE_EVIDENCE"
     if has timedatectl; then
         sync=$(timeout 8 timedatectl show -p NTPSynchronized --value 2>/dev/null) || sync=''
-        e+=$'\n'"NTPSynchronized=${sync:-unknown}"
+        zone=$(timeout 8 timedatectl show -p Timezone --value 2>/dev/null) || zone=''
+        e+=$'\n'"NTPSynchronized=${sync:-unknown}; timezone=${zone:-unknown}"
     fi
     if has chronyc; then
         tracking=$(timeout 5 chronyc -n tracking 2>/dev/null | awk -F: '/^Leap status/{v=$2;gsub(/^[[:space:]]+|[[:space:]]+$/,"",v);print v}') || tracking=''
         e+=$'\n'"chrony leap status=${tracking:-unknown}"
+        if sources=$(timeout 5 chronyc -n sources 2>/dev/null); then
+            e+=$'\n'"chrony sources (selected=*):"$'\n'"$sources"
+        else e+=$'\n'"chrony sources unavailable"; fi
     fi
     if [[ $state == absent && $sync == no ]]; then emit Vulnerable "$e" '표준 시각 동기화 서비스를 사용하지 않고 동기화되지 않은 상태. 가상화 환경의 별도 승인 통제 확인.'
     elif [[ $sync == yes || $tracking == Normal ]]; then emit Manual "$e" '현재 동기화 증거 존재. 승인 NTP 서버·정책 및 폐쇄망/가상화 시간 동기화 방식 확인.'
@@ -1126,7 +1295,10 @@ check_66() {
         v=$(awk '!/^[[:space:]]*(#|$)/{n++}END{print n+0}' "$f"); e+=$'\n'"$f active lines=$v"
     done
     for f in /var/log/messages /var/log/secure /var/log/audit/audit.log /var/log/journal; do
-        exists "$f" && e+=$'\n'"$f present"
+        if exists "$f"; then
+            v=$(stat -Lc '%F; %s bytes; modified=%y' -- "$f" 2>/dev/null) || v='metadata unavailable'
+            e+=$'\n'"$f: $v"
+        else e+=$'\n'"$f: absent"; fi
     done
     emit Manual "$e" '기관 정책에 필요한 인증/시스템/보안 로그 종류, 저장 기간, 영속성, 중앙 전송·감사 및 실제 기록 여부 확인. 로그 내용 자체는 저장하지 않음.'
 }
@@ -1228,6 +1400,8 @@ self_test() (
     # while returning false to skip service-specific probes. Verify the saved
     # result, not only the helper function. No live service/config probe.
     local id state expected port
+    service_package_evidence() { printf '%s\n' 'synthetic package inventory'; }
+    ftp_default_accounts() { :; }
     local -a gated=(U-40 U-45 U-46 U-47 U-48 U-49 U-50 U-51 U-53 U-54 U-55 U-56 U-57 U-59 U-60 U-61)
     for state in absent unknown candidate legacy; do
         for id in "${gated[@]}"; do
@@ -1235,7 +1409,7 @@ self_test() (
             UNITS=''; UNIT_FILES=''; PROCS=''; SOCKETS=''
             expected=Manual
             case $state in
-                absent) expected=N/A;;
+                absent) expected=N/A; [[ $id != U-54 ]] || expected=Good;;
                 unknown) UNIT_OK=0; SOCK_OK=0; PS_OK=0;;
                 candidate)
                     case $id in
@@ -1289,6 +1463,85 @@ self_test() (
         fi
     done
     printf '%s\n' 'PASS: U-43 helper-only, actual daemons, enabled units, NIS+, absent and partial inventory (8 cases).'
+    # DNS helper is not a resolver daemon.
+    UNIT_OK=1; SOCK_OK=1; PS_OK=1
+    UNITS='unbound-anchor.service loaded active exited trust anchor'
+    UNIT_FILES='unbound-anchor.service enabled enabled'
+    PROCS='unbound-anchor'; SOCKETS=''
+    service "$DNS_RE" 53; [[ $SERVICE_STATE == absent ]]
+    if ! run_one U-49 >/dev/null || ! grep -Fxq 'STATUS=N/A' "$REPORT_DIR/items/U-49.txt"; then return 1; fi
+    PROCS='unbound'; service "$DNS_RE" 53; [[ $SERVICE_STATE == present ]]
+    # FTP local-account shell control is independent of daemon applicability.
+    local ftp_case ftp_fixture
+    for ftp_case in absent safe unsafe empty safe_candidate safe_legacy unknown; do
+        UNIT_OK=1; SOCK_OK=1; PS_OK=1
+        UNITS=''; UNIT_FILES=''; PROCS=''; SOCKETS=''; ftp_fixture=''
+        case $ftp_case in
+            absent) expected=N/A;;
+            safe) ftp_fixture='ftp:/sbin/nologin'; expected=Good;;
+            unsafe) ftp_fixture='ftp:/bin/bash'; expected=Vulnerable;;
+            empty) ftp_fixture='ftp:'; expected=Vulnerable;;
+            safe_candidate) ftp_fixture='ftp:/usr/bin/false'; SOCKETS='tcp LISTEN 0 128 0.0.0.0:21 0.0.0.0:*'; expected=Manual;;
+            safe_legacy) ftp_fixture='ftp:/sbin/nologin'; UNITS='xinetd.service loaded active running Xinetd'; expected=Manual;;
+            unknown) PS_OK=0; ftp_fixture='ftp:/sbin/nologin'; expected=Manual;;
+        esac
+        ftp_default_accounts() { printf '%s' "$ftp_fixture"; }
+        if ! run_one U-55 >/dev/null || ! grep -Fxq "STATUS=$expected" "$REPORT_DIR/items/U-55.txt"; then
+            printf 'FAIL: U-55 fixture %s expected %s\n' "$ftp_case" "$expected" >&2; return 1
+        fi
+    done
+    # Account evidence redacts all password fields.
+    printf '%s\n' 'alpha:x:1000:1000::/home/alpha:/bin/bash' 'beta:x:1001:1001::/home/beta:/sbin/nologin' 'gamma:x:1002:1002::/home/gamma:/bin/false' > "$tmp/passwd"
+    printf '%s\n' 'alpha:fixture_secret_hash:::::::' 'beta:!fixture_secret_hash:::::::' 'gamma::::::::' > "$tmp/shadow"
+    local inventory
+    inventory=$(account_inventory "$tmp/passwd" "$tmp/shadow")
+    [[ "$inventory" != *fixture_secret_hash* ]]
+    grep -Eq '^alpha .*password=PS$' <<<"$inventory"
+    grep -Eq '^beta .*password=LK$' <<<"$inventory"
+    grep -Eq '^gamma .*password=NP$' <<<"$inventory"
+    safe_umask 022; safe_umask 027; safe_umask 077; ! safe_umask 002; ! safe_umask 020
+    # Mount and RPM fixture probes are isolated from live system state.
+    if ! (
+        findmnt() { printf '%s\n' '/ xfs' '/boot xfs' '/sys/fs/fuse/connections fusectl' '/proc proc' '/run tmpfs'; }
+        timeout() { shift; [[ $1 == find && ( $2 == / || $2 == /boot ) ]]; }
+        if ! local_scan fixture -nouser -o -nogroup; then exit 1; fi
+        [[ $SCAN_COMPLETE == 1 && $SCAN_COUNT == 0 ]] || exit 1
+        [[ $SCAN_EVIDENCE == *'excluded virtual mount: /sys/fs/fuse/connections (fusectl)'* ]] || exit 1
+        findmnt() { printf '%s\n' '/ xfs' '/data mysteryfs'; }
+        if local_scan fixture -nouser; then exit 1; fi
+        [[ $SCAN_COMPLETE == 0 && $SCAN_EVIDENCE == *'unscanned unsupported filesystem: /data'* ]] || exit 1
+        findmnt() { printf '%s\n' '/ xfs'; }
+        timeout() { return 124; }
+        if local_scan fixture -nouser; then exit 1; fi
+        [[ $SCAN_COMPLETE == 0 && $SCAN_EVIDENCE == *'rc=124'* ]] || exit 1
+        findmnt() { printf '%s\n' '/boot xfs'; }
+        timeout() { return 0; }
+        if local_scan fixture -nouser; then exit 1; fi
+        [[ $SCAN_EVIDENCE == *'root filesystem absent'* ]] || exit 1
+        # Exercise actual find output path handling on a temporary fixture.
+        mkdir -p "$tmp/scan"
+        printf 'fixture' > "$tmp/scan/a file"
+        findmnt() { printf '%s\n' '/ xfs'; }
+        timeout() { shift; [[ $1 == find ]] || return 2; shift 2; command find "$tmp/scan" "$@"; }
+        local SCAN_PATHS_FILE="$tmp/paths" got
+        : > "$SCAN_PATHS_FILE"
+        if ! local_scan fixture -type f; then exit 1; fi
+        [[ $SCAN_COUNT == 1 && $SCAN_COMPLETE == 1 ]] || exit 1
+        IFS= read -r -d '' got < "$SCAN_PATHS_FILE" || exit 1
+        [[ $got == "$tmp/scan/a file" ]] || exit 1
+        rpm() { :; }
+        stat() { printf '%s\n' '4755 root:root'; }
+        timeout() { printf '%s\t%s\t%s\n' '/fixture/a file' '0104755' 'root:root'; }
+        rpm_special_baseline '/fixture/a file'
+        [[ $RPM_SPECIAL_RESULT == match ]] || exit 1
+        stat() { printf '%s\n' '4750 root:root'; }
+        rpm_special_baseline '/fixture/a file'
+        [[ $RPM_SPECIAL_RESULT == mismatch ]] || exit 1
+        timeout() { return 1; }
+        rpm_special_baseline '/fixture/a file'
+        [[ $RPM_SPECIAL_RESULT == unknown ]] || exit 1
+    ); then printf '%s\n' 'FAIL: mount/RPM fixture' >&2; return 1; fi
+    printf '%s\n' 'PASS: DNS helper, 7 FTP account cases, account redaction, umask, mount coverage/timeouts/path capture and RPM metadata fixtures.'
     # A genuine unexpected nonzero exit must remain Error.
     check_01() { emit Good "synthetic evidence" "synthetic review"; return 7; }
     run_one U-01 >/dev/null || return 1
