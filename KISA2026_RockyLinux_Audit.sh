@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KISA2026 Rocky Linux read-only assessment v1.0.0
+# KISA2026 Rocky Linux read-only assessment v1.1.0
 # Independent implementation from KISA 2026 guide, Chapter 01, pp.12-171.
 # https://www.kisa.or.kr/2060204/form?postSeq=22
 # No remediation, package installation, network scanning or configuration changes.
@@ -11,11 +11,11 @@ ORIGINAL_PATH=$PATH
 # Use known system search paths for audit commands; report original PATH separately.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-VERSION=1.0.0
+VERSION=1.1.0
 TIME_LIMIT=180
 OUTPUT_BASE="$PWD/results"
 SELECTED=()
-# A single script: check functions and all metadata are embedded.
+# Shared runtime and KISA metadata; the standalone script is generated from modules.
 declare -A TITLE PAGE SEVERITY
 TITLE[U-01]='root 계정 원격 접속 제한'; SEVERITY[U-01]='상'; PAGE[U-01]=12
 TITLE[U-02]='비밀번호 관리정책 설정'; SEVERITY[U-02]='상'; PAGE[U-02]=15
@@ -278,7 +278,54 @@ local_scan() {
     return 1
 }
 
-# ---------- 1. Account management ----------
+
+# Shared FTP, RPM and SNMP probes.
+ftp_conf() {
+    FTP_CONF=''
+    local f
+    for f in /etc/vsftpd/vsftpd.conf /etc/vsftpd.conf; do
+        [[ -r $f && -f $f ]] && { FTP_CONF=$f; break; }
+    done
+    [[ -n $FTP_CONF ]]
+}
+
+package_versions() {
+    local pkg
+    if ! has rpm; then printf '%s\n' 'rpm unavailable'; return; fi
+    for pkg in "$@"; do rpm -q --qf '%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n' "$pkg" 2>/dev/null || :; done
+}
+
+snmp_stats() {
+    local -a conf=(/etc/snmp/snmpd.conf /etc/snmp/snmpd.local.conf /etc/snmp/snmptrapd.conf)
+    local f; SNMP_FILES=0; SNMP_V1V2=0; SNMP_WEAK=0; SNMP_COMPLEX=0; SNMP_V3=0; SNMP_REVIEW=0; SNMP_WIDE=0
+    for f in "${conf[@]}"; do
+        [[ -f $f && -r $f ]] || continue; ((SNMP_FILES++))
+        local stats
+        stats=$(awk '
+            /^[[:space:]]*#/ {next}
+            {k=tolower($1); val="";src=""}
+            k~/^(includefile|includedir|includesearch|access|group|view|authcommunity|authuser|trapsess|trapsink|trap2sink|informsink)$/ {review++}
+            k~/^(rouser|rwuser|createuser)$/ {v3++;next}
+            k~/^(rocommunity|rwcommunity|rocommunity6|rwcommunity6)$/ {v2++;val=$2;src=$3}
+            k~/^(com2sec|com2sec6)$/ {v2++;i=2;if($i=="-Cn")i+=2;src=$(i+1);val=$(i+2)}
+            val!="" {
+              if(val~/["\047]/){complex++;next}
+              if(tolower(val)=="public"||tolower(val)=="private"||val!~/[a-zA-Z]/||val!~/[0-9]/||
+                 ((val~/[^a-zA-Z0-9]/)?length(val)<8:length(val)<10))weak++;
+              if(src==""||tolower(src)=="default"||src=="*"||src=="0.0.0.0/0"||src=="::/0")wide++;
+            }
+            k~/^(rocommunity|rwcommunity|rocommunity6|rwcommunity6|com2sec|com2sec6)$/ && val=="" {complex++}
+            END{printf "%d %d %d %d %d %d",v2,weak,complex,v3,review,wide}' "$f")
+        local a b c d e w
+        read -r a b c d e w <<<"$stats"
+        SNMP_V1V2=$((SNMP_V1V2+a)); SNMP_WEAK=$((SNMP_WEAK+b)); SNMP_COMPLEX=$((SNMP_COMPLEX+c)); SNMP_V3=$((SNMP_V3+d)); SNMP_REVIEW=$((SNMP_REVIEW+e)); SNMP_WIDE=$((SNMP_WIDE+w))
+    done
+    SNMP_E="config files=$SNMP_FILES; v1/v2 community directives=$SNMP_V1V2; v3 user directives=$SNMP_V3; weak community count=$SNMP_WEAK; unparsed/complex=$SNMP_COMPLEX; other/include/ACL directives=$SNMP_REVIEW; unrestricted source candidates=$SNMP_WIDE"
+}
+
+# Generated from lib/ and checks/. Edit modules, then run scripts/build-standalone.sh.
+
+# U-01.sh
 check_01() {
     service "$TELNET_RE" '23'; local tel=$SERVICE_STATE te=$SERVICE_EVIDENCE
     service "$R_RE" '512|513|514'; local rs=$SERVICE_STATE re=$SERVICE_EVIDENCE
@@ -296,6 +343,8 @@ check_01() {
     elif [[ $v =~ ^(yes|prohibit-password|without-password|forced-commands-only)$ && -z $deny$allow ]]; then emit Vulnerable "$e" 'root 직접 접속 허용 가능. 키 전용도 KISA 원칙과 구분. 업무 승인 예외는 수동 검토(설정 변경 없음).'
     else emit Manual "$e" 'root 접근 조건의 실제 효력 확인.'; fi
 }
+
+# U-02.sh
 check_02() {
     local f opt v cfg pw hist rootq rooth failures=0 unknown=0 e='' max min age
     local -a pq=(/etc/security/pwquality.conf.d/*.conf /etc/security/pwquality.conf)
@@ -351,6 +400,8 @@ check_02() {
     elif ((unknown)); then emit Manual "$e" 'PAM 실제 제어 흐름, root 적용, 미정의 기본값 및 모든 계정 정책 확인. 비밀번호 자체는 검사하지 않음.'
     else emit Good "$e" '로컬 PAM/계정에서 확인 가능한 명시값 기준 충족. 외부 인증과 사용자별 우회는 별도 확인.'; fi
 }
+
+# U-03.sh
 check_03() {
     local f line v base n=0 bad=0 unknown=0 e='' hasfail haspre
     base=$(kv deny /etc/security/faillock.conf)
@@ -381,6 +432,8 @@ check_03() {
     elif ((unknown || n==0)); then emit Manual "$e" 'authselect/PAM 제어 흐름, 기본값, 예외 계정과 실제 잠금 정책 확인.'
     else emit Good "$e" '명시적으로 구성된 표준 PAM의 1~10회 임계값 확인.'; fi
 }
+
+# U-04.sh
 check_04() {
     [[ -r /etc/passwd && -r /etc/shadow ]] || { emit Error 'passwd/shadow read failed' 'root 권한 및 파일 존재 확인.'; return; }
     local e
@@ -390,6 +443,8 @@ check_04() {
     if [[ $e == 'shadow entry missing=0; non-shadow/empty passwd fields=0' ]]; then emit Good "$e" '패스워드 필드 분리 확인.'
     else emit Vulnerable "$e" 'shadow 분리 또는 빈/비정상 패스워드 필드 확인 필요. 실제 값은 미저장.'; fi
 }
+
+# U-05.sh
 check_05() {
     local e
     e=$(awk -F: '$3==0 && $1!="root"{print $1}' /etc/passwd)
@@ -397,6 +452,8 @@ check_05() {
     elif ! awk -F: '$1=="root" && $3==0{ok=1} END{exit !ok}' /etc/passwd; then emit Error 'root UID 0 not found' 'passwd 파일 확인.'
     else emit Good 'root 이외 UID 0 없음.' '로컬 계정 기준.'; fi
 }
+
+# U-06.sh
 check_06() {
     if ! has su; then emit 'N/A' 'su 명령 없음.' '비표준 su 별도 확인.'; return; fi
     local p info u g m wheel e
@@ -409,31 +466,43 @@ check_06() {
     elif [[ -r /etc/pam.d/su ]]; then emit Vulnerable "$e; 명시적 wheel PAM 통제 미관찰" 'su 실행 권한 및 PAM 제한 확인.'
     else emit Manual "$e" 'PAM 구성 확인.'; fi
 }
+
+# U-07.sh
 check_07() {
     emit Manual "$(awk -F: '{printf "%s uid=%s shell=%s\n",$1,$3,$7}' /etc/passwd)" '업무에 불필요한 계정은 담당자가 식별. 시스템·서비스 계정 존재 자체는 취약이 아님.'
 }
+
+# U-08.sh
 check_08() {
     local e
     e=$(awk -F: 'NR==FNR{if($1=="root"||$1=="wheel"||$1=="sudo"){g[$3]=$1;print $1 " gid=" $3 " supplementary=" $4}next} $4 in g {print "primary member " $1 " -> " g[$4]}' /etc/group /etc/passwd)
     emit Manual "${e:-관리 그룹 정보 없음}" 'root/wheel/sudo 및 sudo 정책의 모든 관리자 권한 부여 대상의 업무 필요성 확인.'
 }
+
+# U-09.sh
 check_09() {
     local e
     e=$(awk -F: 'NR==FNR{primary[$4]=1;next}{g[$3]=1;if(!($3 in primary)&&$4=="")print "no local member: " $1 " gid=" $3}
        END{for(i in primary)if(!(i in g))print "missing local primary GID: "i}' /etc/passwd /etc/group)
     emit Manual "${e:-로컬 비어 있는 그룹/미등록 기본 GID 미관찰}" '비어 있는 시스템 그룹은 정상일 수 있으므로 설치 패키지와 운영 필요성 확인.'
 }
+
+# U-10.sh
 check_10() {
     local e
     e=$(awk -F: '{n[$3]++;u[$3]=u[$3]" "$1} END{for(i in n)if(n[i]>1)print "UID="i":"u[i]}' /etc/passwd)
     if [[ -n $e ]]; then emit Vulnerable "$e" '중복 UID가 있는 로컬 계정 확인.'; else emit Good '로컬 UID 중복 없음.' '외부 디렉터리 계정 제외.'; fi
 }
+
+# U-11.sh
 check_11() {
     local e
     e=$(awk -F: '$1 ~ /^(daemon|bin|sys|adm|listen|nobody|nobody4|noaccess|diag|operator|games|mail|lp|ftp|sshd|apache|chrony|postfix|rpc|rpcuser|named|tss|polkitd)$/ && $7 !~ /(^|\/)(nologin|false)$/ {print $1 " shell=" $7}' /etc/passwd)
     if [[ -n $e ]]; then emit Vulnerable "$e" '일반적으로 대화형 로그인이 필요 없는 계정의 쉘 확인. 승인된 역할 예외 별도 검토.'
     else emit Manual '대표 비로그인 시스템 계정에서 부적절한 쉘 미관찰.' '기타 서비스 계정의 실제 로그온 필요성 검토.'; fi
 }
+
+# U-12.sh
 check_12() {
     local f d u uid gid home shell e='' n=0
     local -a paths=(/etc/profile /etc/bashrc /etc/profile.d/*.sh /etc/csh.cshrc /etc/csh.login)
@@ -458,6 +527,8 @@ check_12() {
     if ((n==0)); then emit Vulnerable '표준 시스템/로그인 계정 초기화 파일에서 TMOUT/autologout 설정 미관찰.' '600초 이하 설정 및 실제 쉘 적용 확인.'
     else emit Manual "$e" '쉘 초기화 파일은 실행하지 않음. 실제 로그인 환경에서 TMOUT 1~600초(또는 csh 1~10분), readonly/export 및 우선순위 검토.'; fi
 }
+
+# U-13.sh
 check_13() {
     local f p meth e='' counts
     [[ -r /etc/shadow ]] || { emit Error 'shadow read failed' '권한 확인.'; return; }
@@ -482,7 +553,7 @@ check_13() {
     else emit Manual "$e" 'OS별 libcrypt 기본값 및 PAM 우선순위 확인. 비밀번호 해시 자체는 저장하지 않음.'; fi
 }
 
-# ---------- 2. Files and directories ----------
+# U-14.sh
 check_14() {
     local entry e='' bad=0 unknown=0 info u m f
     # Audit invoking PATH without loading or executing untrusted shell startup files.
@@ -504,13 +575,19 @@ check_14() {
     if ((bad)); then emit Vulnerable "$e" '실행 중 PATH에 상대경로/쓰기 가능한 경로 또는 비-root 소유 경로 확인.'
     else emit Manual "$e" '현재 PATH만 정적 점검. root의 실제 로그인 PATH와 초기화 파일 및 상위 디렉터리 권한 확인.'; fi
 }
+
+# U-15.sh
 check_15() {
     local_scan '소유 UID/GID 미등록' -nouser -o -nogroup || :
     if ((SCAN_COUNT>0)); then emit Vulnerable "$SCAN_EVIDENCE" '등록되지 않은 소유자/그룹 발견. 외부 NSS에 등록된 계정도 확인.'
     elif ((SCAN_COMPLETE)); then emit Good "$SCAN_EVIDENCE" '검사한 로컬 마운트에서 소유자/그룹 미등록 항목 없음.'
     else emit Manual "$SCAN_EVIDENCE" '미완료 범위 재점검 필요.'; fi
 }
+
+# U-16.sh
 check_16() { audit_files 644 0 yes /etc/passwd; }
+
+# U-17.sh
 check_17() {
     local d f info u m n=0 bad=0 error=0 e=''
     local -a dirs=(/etc/rc.d/init.d /etc/systemd/system /usr/lib/systemd/system /etc/rc.d/rc0.d /etc/rc.d/rc1.d /etc/rc.d/rc2.d /etc/rc.d/rc3.d /etc/rc.d/rc4.d /etc/rc.d/rc5.d /etc/rc.d/rc6.d)
@@ -537,25 +614,39 @@ check_17() {
     elif ((error || n==0)); then emit Manual "$e" '시작 경로를 완전히 확인하지 못함.'
     else emit Good "$e" '표준 시작 스크립트/유닛 및 drop-in 파일·디렉터리 권한 충족. ExecStart 외부 대상은 별도 검토.'; fi
 }
+
+# U-18.sh
 check_18() { audit_files 400 0 yes /etc/shadow; }
+
+# U-19.sh
 check_19() { audit_files 644 0 yes /etc/hosts; }
+
+# U-20.sh
 check_20() { audit_files 600 0 no /etc/inetd.conf /etc/xinetd.conf /etc/xinetd.d/*; }
+
+# U-21.sh
 check_21() {
     local owners='0' id user
     for user in bin sys; do id=$(awk -F: -v u="$user" '$1==u {print $3;exit}' /etc/passwd); [[ -n $id ]] && owners+=",$id"; done
     audit_files 640 "$owners" no /etc/syslog.conf /etc/rsyslog.conf /etc/rsyslog.d/*.conf
 }
+
+# U-22.sh
 check_22() {
     local owners='0' id user
     for user in bin sys; do id=$(awk -F: -v u="$user" '$1==u {print $3;exit}' /etc/passwd); [[ -n $id ]] && owners+=",$id"; done
     audit_files 644 "$owners" yes /etc/services
 }
+
+# U-23.sh
 check_23() {
     local_scan 'SUID/SGID 실행 파일 후보' -type f -perm /6000 || :
     if ((SCAN_COUNT>0)); then emit Manual "$SCAN_EVIDENCE" '필수 su/passwd 등 정상 파일과 불필요한 특수 권한 구분. Sticky bit 정상 활용(/tmp 등) 및 승인 기준 확인.'
     elif ((SCAN_COMPLETE)); then emit Good "$SCAN_EVIDENCE" '검사 범위에서 SUID/SGID 파일 없음.'
     else emit Manual "$SCAN_EVIDENCE" '미완료 범위 재점검.'; fi
 }
+
+# U-24.sh
 check_24() {
     local u uid gid home shell f info owner mode n=0 bad=0 err=0 e=''
     local -a names=(.profile .kshrc .cshrc .bashrc .bash_profile .bash_login .login .exrc .netrc .zshrc .zprofile)
@@ -573,12 +664,16 @@ check_24() {
     elif ((err)); then emit Manual "$e" '수집 누락 확인.'
     else emit Good "$e" '표준 로컬 로그인 계정의 확인된 환경 파일 권한 충족. 기타 서비스 계정·외부 계정 별도 확인.'; fi
 }
+
+# U-25.sh
 check_25() {
     local_scan 'world-writable 일반 파일' -type f -perm -0002 || :
     if ((SCAN_COUNT>0)); then emit Manual "$SCAN_EVIDENCE" '파일 쓰기 권한의 업무상 필요성 및 승인 여부 확인. 미승인 파일은 취약.'
     elif ((SCAN_COMPLETE)); then emit Good "$SCAN_EVIDENCE" '검사 범위에서 other writable 일반 파일 없음.'
     else emit Manual "$SCAN_EVIDENCE" '점검 미완료 범위 재확인.'; fi
 }
+
+# U-26.sh
 check_26() {
     local e rc
     e=$(timeout "$TIME_LIMIT" find /dev -xdev \( -path /dev/shm -o -path /dev/mqueue \) -prune -o -type f -ls 2>/dev/null | awk 'NR<=80{print} END{print "MATCH_COUNT=" NR}')
@@ -587,6 +682,8 @@ check_26() {
     elif [[ $e == 'MATCH_COUNT=0' ]]; then emit Good "$e" '/dev의 일반 파일 미관찰(/dev/shm, /dev/mqueue 제외).'
     else emit Manual "$e" '정상 생성 파일과 불필요한 비장치 파일 구분.'; fi
 }
+
+# U-27.sh
 check_27() {
     service "$R_RE" '512|513|514'
     local state=$SERVICE_STATE e=$SERVICE_EVIDENCE f u uid gid home shell info ow m n=0 bad=0 err=0
@@ -606,6 +703,8 @@ check_27() {
     elif [[ $state == present ]] && ((bad)); then emit Vulnerable "$e" 'r 계열 서비스 관련 신뢰 파일 정책/권한 미충족.'
     else emit Manual "$e" '서비스의 실제 사용 여부와 신뢰 관계를 확인. rsync만 사용하거나 파일이 남은 환경은 구분.'; fi
 }
+
+# U-28.sh
 check_28() {
     local e='' v
     if has firewall-cmd && has systemctl && systemctl is-active --quiet firewalld.service; then
@@ -620,10 +719,14 @@ check_28() {
     for v in /etc/hosts.allow /etc/hosts.deny; do [[ -r $v ]] && e+="$v active lines=$(awk '!/^[[:space:]]*(#|$)/ {n++}END{print n+0}' "$v")"$'\n'; done
     emit Manual "${e:-방화벽 데이터 미수집}" 'firewalld zone/rich rule, nftables/IPv6, 실제 listening 포트, SSH/서비스별 허용 IP와 네트워크 방화벽을 기관 승인 목록과 대조. TCP Wrappers 파일 존재만으로 양호 처리하지 않음.'
 }
+
+# U-29.sh
 check_29() {
     if ! exists /etc/hosts.lpd; then emit Good '/etc/hosts.lpd 없음.' '표준 LPD 신뢰 파일 미사용.'
     else audit_files 600 0 yes /etc/hosts.lpd; fi
 }
+
+# U-30.sh
 check_30() {
     local v f e="호출 당시 umask=$ORIGINAL_UMASK; login.defs UMASK=$(kv UMASK /etc/login.defs)"$'\n'
     local n=0 u uid gid home shell
@@ -637,6 +740,8 @@ check_30() {
     if [[ $ORIGINAL_UMASK =~ ^[0-7]{1,4}$ ]] && (( (8#$ORIGINAL_UMASK & 8#022) != 8#022 )); then emit Vulnerable "$e" '현재 호출 환경이 group/other 쓰기 차단 022를 충족하지 않음. 프로필의 실제 적용 별도 확인.'
     else emit Manual "$e" '현재 umask와 실제 로그인/서비스별 초기화 우선순위 확인. 현재 실행 환경만으로 전체 사용자 설정을 양호 처리하지 않음.'; fi
 }
+
+# U-31.sh
 check_31() {
     local u uid gid home shell info ow mode n=0 bad=0 err=0 e=''
     while IFS=: read -r u uid gid home shell; do
@@ -650,6 +755,8 @@ check_31() {
     elif ((err || n==0)); then emit Manual "$e" '누락 홈(U-32), 외부/서비스 계정 별도 확인.'
     else emit Good "$e" '로컬 로그인 계정의 홈 소유 및 쓰기 권한 기준 충족.'; fi
 }
+
+# U-32.sh
 check_32() {
     local u uid gid home shell n=0 bad=0 e=''
     while IFS=: read -r u uid gid home shell; do
@@ -660,6 +767,8 @@ check_32() {
     elif ((n==0)); then emit Error '대상 로그인 계정 없음.' 'passwd 확인.'
     else emit Good "로그인 계정=$n; 지정 홈 존재" '비로그인 서비스 계정의 의도적 홈 미설정은 별도 검토.'; fi
 }
+
+# U-33.sh
 check_33() {
     local_scan '숨김 파일/디렉터리 후보' \( -type f -o -type d \) -name '.*' || :
     # Most dotfiles are legitimate; always require review when present.
@@ -668,16 +777,10 @@ check_33() {
     else emit Manual "$SCAN_EVIDENCE" '미완료 범위 재확인.'; fi
 }
 
-# ---------- 3. Service management ----------
+# U-34.sh
 check_34() { service_check '^(finger|fingerd|in.fingerd)([.@-]|$)' '79' banned Finger yes; }
-ftp_conf() {
-    FTP_CONF=''
-    local f
-    for f in /etc/vsftpd/vsftpd.conf /etc/vsftpd.conf; do
-        [[ -r $f && -f $f ]] && { FTP_CONF=$f; break; }
-    done
-    [[ -n $FTP_CONF ]]
-}
+
+# U-35.sh
 check_35() {
     local e='' relevant=0 unknown=0 bad=0 v
     service "$FTP_RE" '21|990'
@@ -711,7 +814,11 @@ check_35() {
     elif ((relevant==0)); then emit 'N/A' "$e" '표준 공유 서비스 미사용 관찰.'
     else emit Good "$e" '확인된 표준 FTP 익명 접속 설정 차단. 비표준 데몬 별도 확인.'; fi
 }
+
+# U-36.sh
 check_36() { service_check "$R_RE" '512|513|514|873' review 'r 계열/rsync' yes; }
+
+# U-37.sh
 check_37() {
     service '^(crond|cron|atd)([.@-]|$)' ''
     local state=$SERVICE_STATE e=$SERVICE_EVIDENCE x info uid m n=0 bad=0 err=0
@@ -737,8 +844,14 @@ check_37() {
     elif [[ $state == absent ]] && ((n==0)); then emit 'N/A' "$e" '대상 cron/at 서비스 및 설정 미관찰.'
     else emit Manual "$e" '개별 사용자 crontab/spool, allow/deny의 유효 정책 및 스케줄러 필요성 확인.'; fi
 }
+
+# U-38.sh
 check_38() { service_check '^(echo|discard|daytime|chargen)([.@-]|$)' '7|9|13|19' banned 'Echo/Discard/Daytime/Chargen' yes; }
+
+# U-39.sh
 check_39() { service_check "$NFS_RE" '2049' review NFS; }
+
+# U-40.sh
 check_40() {
     applicable "$NFS_RE" '2049' NFS || return
     local e=$SERVICE_EVIDENCE f info ow m n=0 bad=0 wide=0
@@ -757,19 +870,26 @@ check_40() {
     if ((bad || wide)); then emit Vulnerable "$e" 'NFS 설정 파일 권한 또는 모든 호스트 허용 후보 확인. 실제 export 및 기관 허용 목록 대조.'
     else emit Manual "$e" 'exportfs -v와 실제 클라이언트 범위, root_squash 및 접근 권한, include/네트워크 예외를 검토.'; fi
 }
+
+# U-41.sh
 check_41() { service_check '^(autofs|automount|automountd)([.@-]|$)' '' review 'automount/autofs'; }
+
+# U-42.sh
 check_42() { service_check '^(rpcbind|rpc\.statd|rpc\.mountd|rpc\.rquotad|rpc\.nfsd|rpc\.gssd|rpc\.idmapd|rpc-statd|rpc-gssd|rpc-svcgssd|nfs-idmapd|rquotad)([.@-]|$)' '111' review 'RPC'; }
+
+# U-43.sh
 check_43() { service_check '^(ypserv|ypbind|yppasswdd|ypxfrd|rpc\.yppasswdd|nis)([.@-]|$)' '' banned 'NIS'; }
+
+# U-44.sh
 check_44() { service_check '^(tftp|tftpd|in.tftpd|talk|talkd|ntalk|ntalkd|in.talkd|in.ntalkd)([.@-]|$)' '69|517|518' banned 'TFTP/Talk/NTalk' yes; }
-package_versions() {
-    local pkg
-    if ! has rpm; then printf '%s\n' 'rpm unavailable'; return; fi
-    for pkg in "$@"; do rpm -q --qf '%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n' "$pkg" 2>/dev/null || :; done
-}
+
+# U-45.sh
 check_45() {
     applicable "$MAIL_RE" '25|465|587' '메일' || return
     emit Manual "$SERVICE_EVIDENCE"$'\n'"$(package_versions postfix sendmail exim)" '설치된 실제 메일 서비스와 Rocky/RHEL 보안 권고 및 백포트 수정 이력 비교. 인터넷 조회 없이 최신 여부를 단정하지 않음.'
 }
+
+# U-46.sh
 check_46() {
     applicable "$MAIL_RE" '25|465|587' '메일' || return
     local e=$SERVICE_EVIDENCE p v
@@ -786,6 +906,8 @@ check_46() {
     done
     emit Manual "$e" '실제 Sendmail restrictqrun, Postfix postsuper 또는 Exim 관리 명령 사용 제한과 일반 사용자 권한 확인.'
 }
+
+# U-47.sh
 check_47() {
     applicable "$MAIL_RE" '25|465|587' '메일' || return
     local e=$SERVICE_EVIDENCE v
@@ -796,6 +918,8 @@ check_47() {
     fi
     emit Manual "$e" '메일 릴레이 승인 네트워크·인증 및 규칙 순서를 실제 유효 설정에서 확인. 원격 릴레이 시험은 수행하지 않음.'
 }
+
+# U-48.sh
 check_48() {
     applicable "$MAIL_RE" '25|465|587' '메일' || return
     local e=$SERVICE_EVIDENCE v='' send=0 ex=0
@@ -809,10 +933,14 @@ check_48() {
     if [[ $v == yes && $send == 0 && $ex == 0 ]]; then emit Good "$e" 'Postfix VRFY 비활성화 명시값 확인. 다른 데몬/사용자 정의 SMTP 별도 검토.'
     else emit Manual "$e" '메일 소프트웨어별 VRFY/EXPN 제한의 실제 적용 확인.'; fi
 }
+
+# U-49.sh
 check_49() {
     applicable "$DNS_RE" '53' DNS || return
     emit Manual "$SERVICE_EVIDENCE"$'\n'"$(package_versions bind bind-utils unbound dnsmasq pdns)" 'DNS 데몬/버전과 벤더 보안 수정 및 정기 패치 정책 비교. 설치 버전 숫자만으로 최신 판단하지 않음.'
 }
+
+# U-50.sh
 check_50() {
     applicable "$DNS_RE" '53' DNS || return
     local e=$SERVICE_EVIDENCE n
@@ -822,6 +950,8 @@ check_50() {
     fi
     emit Manual "$e" '권한 DNS의 options/view/zone/include별 zone transfer ACL 및 TSIG 확인. 단순 문자열 존재로 양호 처리하지 않음.'
 }
+
+# U-51.sh
 check_51() {
     applicable "$DNS_RE" '53' DNS || return
     local e=$SERVICE_EVIDENCE n
@@ -831,7 +961,11 @@ check_51() {
     fi
     emit Manual "$e" '동적 업데이트 차단 또는 승인된 update-policy/TSIG 제한의 모든 zone·include 유효 설정 확인.'
 }
+
+# U-52.sh
 check_52() { service_check "$TELNET_RE" '23' banned Telnet yes; }
+
+# U-53.sh
 check_53() {
     applicable "$FTP_RE" '21|990' FTP yes || return
     local e=$SERVICE_EVIDENCE v
@@ -841,6 +975,8 @@ check_53() {
     fi
     emit Manual "$e" '실제 FTP 배너의 제품·버전 정보 노출 여부를 승인된 환경에서 확인. 배너 원문 및 네트워크 접속 시험 미수행.'
 }
+
+# U-54.sh
 check_54() {
     applicable "$FTP_RE" '21|990' FTP yes || return
     local e=$SERVICE_EVIDENCE v localp anonp anon
@@ -852,18 +988,24 @@ check_54() {
     fi
     emit Manual "$e" 'FTPS의 로그인 및 데이터 채널 암호화 강제, 비표준 FTP 구성 확인. SSH SFTP는 FTP 데몬과 별개.'
 }
+
+# U-55.sh
 check_55() {
     applicable "$FTP_RE" '21|990' FTP yes || return
     local candidates
     candidates=$(awk -F: '$1=="ftp" || $1=="anonymous" {print $1" shell="$7}' /etc/passwd)
     emit Manual "$SERVICE_EVIDENCE"$'\n'"${candidates:-기본 FTP 이름의 로컬 계정 없음}" '실제 FTP 허용 사용자(가상 계정 포함)를 식별하여 false/nologin 쉘인지 확인.'
 }
+
+# U-56.sh
 check_56() {
     applicable "$FTP_RE" '21|990' FTP yes || return
     local e=$SERVICE_EVIDENCE v
     if ftp_conf; then v=$(kv tcp_wrappers "$FTP_CONF"); e+=$'\n'"vsftpd tcp_wrappers=${v:-unset}"; fi
     emit Manual "$e" '허용 IP 기반 방화벽/서비스 접근제어와 실제 사용 가능한 접근 제한 기능 확인. hosts.allow만으로 양호 처리하지 않음.'
 }
+
+# U-57.sh
 check_57() {
     applicable "$FTP_RE" '21|990' FTP yes || return
     local e=$SERVICE_EVIDENCE n=0 rootn=0 f v
@@ -876,53 +1018,35 @@ check_57() {
     fi
     emit Manual "$e; list files=$n; root entries=$rootn" '실제 PAM ftpusers, userlist_enable/deny/허용목록과 root 차단 효력 확인. 단순 목록 존재는 충분하지 않음.'
 }
+
+# U-58.sh
 check_58() { service_check "$SNMP_RE" '161|162' review SNMP; }
-# Net-SNMP: only counts, no community strings, keys, or config contents leave the parser.
-snmp_stats() {
-    local -a conf=(/etc/snmp/snmpd.conf /etc/snmp/snmpd.local.conf /etc/snmp/snmptrapd.conf)
-    local f; SNMP_FILES=0; SNMP_V1V2=0; SNMP_WEAK=0; SNMP_COMPLEX=0; SNMP_V3=0; SNMP_REVIEW=0; SNMP_WIDE=0
-    for f in "${conf[@]}"; do
-        [[ -f $f && -r $f ]] || continue; ((SNMP_FILES++))
-        local stats
-        stats=$(awk '
-            /^[[:space:]]*#/ {next}
-            {k=tolower($1); val="";src=""}
-            k~/^(includefile|includedir|includesearch|access|group|view|authcommunity|authuser|trapsess|trapsink|trap2sink|informsink)$/ {review++}
-            k~/^(rouser|rwuser|createuser)$/ {v3++;next}
-            k~/^(rocommunity|rwcommunity|rocommunity6|rwcommunity6)$/ {v2++;val=$2;src=$3}
-            k~/^(com2sec|com2sec6)$/ {v2++;i=2;if($i=="-Cn")i+=2;src=$(i+1);val=$(i+2)}
-            val!="" {
-              if(val~/["\047]/){complex++;next}
-              if(tolower(val)=="public"||tolower(val)=="private"||val!~/[a-zA-Z]/||val!~/[0-9]/||
-                 ((val~/[^a-zA-Z0-9]/)?length(val)<8:length(val)<10))weak++;
-              if(src==""||tolower(src)=="default"||src=="*"||src=="0.0.0.0/0"||src=="::/0")wide++;
-            }
-            k~/^(rocommunity|rwcommunity|rocommunity6|rwcommunity6|com2sec|com2sec6)$/ && val=="" {complex++}
-            END{printf "%d %d %d %d %d %d",v2,weak,complex,v3,review,wide}' "$f")
-        local a b c d e w
-        read -r a b c d e w <<<"$stats"
-        SNMP_V1V2=$((SNMP_V1V2+a)); SNMP_WEAK=$((SNMP_WEAK+b)); SNMP_COMPLEX=$((SNMP_COMPLEX+c)); SNMP_V3=$((SNMP_V3+d)); SNMP_REVIEW=$((SNMP_REVIEW+e)); SNMP_WIDE=$((SNMP_WIDE+w))
-    done
-    SNMP_E="config files=$SNMP_FILES; v1/v2 community directives=$SNMP_V1V2; v3 user directives=$SNMP_V3; weak community count=$SNMP_WEAK; unparsed/complex=$SNMP_COMPLEX; other/include/ACL directives=$SNMP_REVIEW; unrestricted source candidates=$SNMP_WIDE"
-}
+
+# U-59.sh
 check_59() {
     applicable "$SNMP_RE" '161|162' SNMP || return
     snmp_stats
     if ((SNMP_V1V2>0)); then emit Vulnerable "$SNMP_E" 'v1/v2c 커뮤니티 기반 설정 확인. 실제 활성 버전 및 v3 authPriv 사용 검토.'
     else emit Manual "$SNMP_E" '실제 v3 제한, config include/명령행, trap 설정과 보안 수준 확인.'; fi
 }
+
+# U-60.sh
 check_60() {
     applicable "$SNMP_RE" '161|162' SNMP || return
     snmp_stats
     if ((SNMP_WEAK>0)); then emit Vulnerable "$SNMP_E" '기본값 또는 복잡도 기준 미충족 커뮤니티 검출(문자열 비공개).'
     else emit Manual "$SNMP_E" 'v1/v2c 미사용(v3 전용) 여부, 추가 구성과 커뮤니티 복잡도 유효성 확인. 원문 미저장.'; fi
 }
+
+# U-61.sh
 check_61() {
     applicable "$SNMP_RE" '161|162' SNMP || return
     snmp_stats
     if ((SNMP_WIDE>0)); then emit Vulnerable "$SNMP_E" '커뮤니티 설정 내 모든 출발지 허용 후보 확인. 외부 방화벽 등의 보완 통제 별도 검토.'
     else emit Manual "$SNMP_E" 'SNMP VACM/source 제한, IPv4/IPv6 및 방화벽의 기관 허용 IP 대조 필요.'; fi
 }
+
+# U-62.sh
 check_62() {
     local f e='' n=0
     for f in /etc/issue /etc/issue.net /etc/motd; do
@@ -937,6 +1061,8 @@ check_62() {
     if ((n==0)) && [[ $state == absent ]]; then emit Vulnerable "$e" '표준 로그인 경고 메시지 파일 미설정.'
     else emit Manual "$e" '실제 비인가 접근 금지/법적 고지 문구, SSH 및 활성 Telnet/FTP/SMTP/DNS 배너의 적용과 취약 정보 미노출 확인.'; fi
 }
+
+# U-63.sh
 check_63() {
     if ! has sudo && ! exists /etc/sudoers; then emit 'N/A' 'sudo/sudoers 미관찰.' '비표준 권한 상승 정책 확인.'; return; fi
     local f info u m n=0 bad=0 err=0 syntax='not checked' e=''
@@ -955,7 +1081,7 @@ check_63() {
     else emit Good "$e syntax=$syntax" '표준 sudoers 파일 소유/권한과 구문 확인. 개별 sudo 권한의 업무 필요성은 U-08 등에서 별도 검토.'; fi
 }
 
-# ---------- 4. Patch management ----------
+# U-64.sh
 check_64() {
     local e="실행 OS=$OS_NAME ($OS_VERSION); kernel=$(uname -r)"$'\n'"$(package_versions rocky-release kernel kernel-core openssh-server openssl glibc bash)"
     local v=''
@@ -963,7 +1089,7 @@ check_64() {
     emit Manual "$e" 'Rocky 공식 현재 minor 릴리스 및 보안 공지/RPM backport와 비교. 이전 minor는 신규 minor 출시 후 일반 보안 업데이트가 종료될 수 있음. 오프라인 기준으로 정책/패치 이력을 확인하고 버전 업그레이드는 수행하지 않음.'
 }
 
-# ---------- 5. Logging ----------
+# U-65.sh
 check_65() {
     local e='' sync='' tracking=''; service '^(chronyd|ntpd|systemd-timesyncd)([.@-]|$)' '123'
     local state=$SERVICE_STATE; e="$SERVICE_EVIDENCE"
@@ -979,6 +1105,8 @@ check_65() {
     elif [[ $sync == yes || $tracking == Normal ]]; then emit Manual "$e" '현재 동기화 증거 존재. 승인 NTP 서버·정책 및 폐쇄망/가상화 시간 동기화 방식 확인.'
     else emit Manual "$e" '시간 동기화 상태/서비스 및 기관 시간원 설정 확인.'; fi
 }
+
+# U-66.sh
 check_66() {
     local e='' v f
     service '^(rsyslogd|rsyslog|syslog-ng|syslog|systemd-journald)([.@-]|$)' ''
@@ -992,6 +1120,8 @@ check_66() {
     done
     emit Manual "$e" '기관 정책에 필요한 인증/시스템/보안 로그 종류, 저장 기간, 영속성, 중앙 전송·감사 및 실제 기록 여부 확인. 로그 내용 자체는 저장하지 않음.'
 }
+
+# U-67.sh
 check_67() {
     local d e='' n=0 bad=0 err=0 raw rc
     for d in /var/log /var/adm /var/adm/syslog; do
@@ -1016,6 +1146,7 @@ check_67() {
     else emit Good "$e" '표준 로컬 로그 파일의 소유/권한 기준 충족.'; fi
 }
 
+# Shared report and command-line runner.
 usage() {
     cat <<'HELP'
 KISA 2026 Rocky Linux audit (diagnostic only)
@@ -1026,6 +1157,8 @@ KISA 2026 Rocky Linux audit (diagnostic only)
   sudo bash KISA2026_RockyLinux_Audit.sh --scan-timeout 300
   bash KISA2026_RockyLinux_Audit.sh --list
   bash KISA2026_RockyLinux_Audit.sh --self-test
+  sudo bash Run-KisaAudit.sh                  # modular runner
+  sudo bash checks/U-01.sh                    # individual item (keep folder structure)
 지원: 부팅된 Rocky Linux 8/9/10 (로컬 호스트). Linux/UNIX KISA 2026 확장 적용.
 기본 결과: ./results/KISA2026_<HOST>_<VERSION>_<TIME>_<RANDOM>/
   KISA2026_result.txt / KISA2026_summary.tsv / items/U-01.txt ... U-67.txt
@@ -1191,4 +1324,5 @@ main() {
     # Completed audit is not a compliance pass. Error status requires follow-up.
     return 0
 }
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
