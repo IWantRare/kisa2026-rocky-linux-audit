@@ -1,2 +1,83 @@
-# kisa2026-rocky-linux-audit
-KISA 2026 UNIX U-01~U-67 진단 전용 스크립트 (Rocky Linux 8/9/10)
+# KISA 2026 Rocky Linux 취약점 진단
+
+v1.0.0 | Rocky Linux 8, 9, 10 | 진단 전용 (읽기 전용)
+
+KISA의 [2026 주요정보통신기반시설 기술적 취약점 분석·평가 방법 상세가이드](https://www.kisa.or.kr/2060204/form?postSeq=22) (2025-12-24 게시), Chapter 01 UNIX 서버를 바탕으로 독립 작성한 Bash 진단 스크립트이다. KISA 공식 배포 도구나 인증 결과는 아니다.
+
+## 지원 범위
+
+- U-01~U-67, 총 67개 항목 (원문 p.12~171)
+- OS 버전 자동 인식: Rocky Linux 8.x, 9.x, 10.x
+- 실제 부팅된 systemd 기반 VM/서버의 로컬 점검 (컨테이너 및 오프라인 qcow2 미지원)
+- 단일 스크립트로 전체·개별·복수 항목 점검 가능
+- 결과와 항목별 증적을 TXT 및 TSV 형식으로 로컬 저장
+- 설정 변경, 서비스 재시작, 패키지 설치·업그레이드, 네트워크 스캔 및 자동 조치 없음
+
+| 영역 | 점검 코드 | 개수 |
+|---|---|---:|
+| 계정 관리 | U-01~U-13 | 13 |
+| 파일 및 디렉터리 | U-14~U-33 | 20 |
+| 서비스 관리 | U-34~U-63 | 30 |
+| 패치 관리 | U-64 | 1 |
+| 로그 관리 | U-65~U-67 | 3 |
+| 합계 | | 67 |
+
+## 실행 방법
+
+GitHub의 Code → Download ZIP으로 다운로드하고 압축 해제한다. 대상 Rocky Linux VM에 스크립트를 복사한다. root 권한이 필요하나, 문법과 자체 테스트는 일반 계정에서도 실행할 수 있다.
+
+```bash
+# 문법 검사 및 보조 함수/결과 저장 테스트
+bash -n KISA2026_RockyLinux_Audit.sh
+bash KISA2026_RockyLinux_Audit.sh --self-test
+
+# 전체 점검 (root 계정)
+bash KISA2026_RockyLinux_Audit.sh
+
+# 개별 점검
+bash KISA2026_RockyLinux_Audit.sh --item U-01
+
+# 여러 항목 및 저장 디렉터리 지정
+bash KISA2026_RockyLinux_Audit.sh --item U-01,U-02,U-03 --output-dir /root/kisa-results
+
+# 로컬 파일 검색 제한 시간 변경(초)
+bash KISA2026_RockyLinux_Audit.sh --scan-timeout 300
+
+# 점검 목록 및 도움말
+bash KISA2026_RockyLinux_Audit.sh --list
+bash KISA2026_RockyLinux_Audit.sh --help
+```
+
+일반 계정에서는 허가된 sudo 권한으로 진단을 실행한다. 운영 장비 전에 시험 VM에서 검증한다.
+
+## 결과 파일
+
+```text
+results/
+  KISA2026_<HOST>_<VERSION>_<TIME>_<RANDOM>/
+    KISA2026_result.txt
+    KISA2026_summary.tsv
+    items/
+      U-01.txt
+      U-02.txt
+      ...
+      U-67.txt
+```
+
+| 판정 | 의미 |
+|---|---|
+| Good | 수집된 증적 기준 양호 |
+| Vulnerable | 확인된 기준 미충족 |
+| Manual | 운영 정책·실효 설정 등 담당자 수동 확인 필요 |
+| N/A | 확인된 범위에서 적용 대상 없음 |
+| Error | 진단 중 증적 수집 또는 실행 오류 |
+
+Manual, N/A, Error는 Good에 합산하지 않는다. 실제 결과는 호스트명, 계정명, 서비스 및 내부 경로 등을 포함할 수 있으므로 Git에 업로드하지 않는다. 비밀번호 해시 및 SNMP 커뮤니티 문자열 원문은 보고서에 기록하지 않는다.
+
+## 제한 및 검증
+
+- 원문 항목 번호와 시작 페이지 대조, Bash 문법 및 보조 함수/결과 저장 자체 테스트 완료.
+- 실제 Rocky Linux 8/9/10 VM에서 전체 U-01~U-67 실행 검증은 아직 하지 못했다.
+- 로컬 파일 시스템 및 표준 설정·서비스를 점검한다. 운영 환경의 별도 설정, 네트워크 정책, 외부 계정, 비표준 서비스, 실제 패치 최신성 등은 수동 검토가 필요하다.
+- 일부 이전 마이너 릴리스는 후속 릴리스로 대체되어 보안 업데이트 지원이 종료될 수 있다. U-64는 [Rocky Linux 공식 릴리스 정책](https://docs.rockylinux.org/latest/releases/) 및 벤더 보안 권고와 대조해야 한다.
+- root SSH 접속 허용 등 업무상 필요한 예외가 취약 또는 수동 확인으로 나올 수 있으나, 스크립트는 설정을 변경하지 않는다. 최종 판정은 기관의 승인된 보안 정책과 증적을 바탕으로 결정한다.

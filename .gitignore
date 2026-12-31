@@ -1,0 +1,18 @@
+# 실제 진단 결과 및 증적 (절대 커밋하지 않음)
+/results/
+KISA2026_*/
+KISA2026_result.txt
+KISA2026_summary.tsv
+items/
+*.log
+.probe-*.tmp
+
+# VM 이미지와 압축 백업
+*.qcow2
+*.vmdk
+*.raw
+*.img
+*.iso
+*.zip
+*.tar.gz
+*.bak
